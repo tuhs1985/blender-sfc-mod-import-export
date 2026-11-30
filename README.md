@@ -93,3 +93,5 @@ See [model manual notes](docs/model-manual-op-notes.md) for the Orion Pirates sc
 Complete the remaining closeout review and retain the optional final Orion Pirates sample for the user's in-game check. Keep original game assets and third-party binaries out of the repository unless their redistribution is authorized.
 
 Substantive changes use [OpenSpec](https://github.com/Fission-AI/OpenSpec). Project context and change artifacts live in `openspec/`; Codex workflow skills are in `.agents/skills/`.
+
+Contributors and agents: see [project workflow](docs/workflow.md) and [AGENTS.md](AGENTS.md) for planning authority, verification, and delegation guidance.

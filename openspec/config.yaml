@@ -15,9 +15,8 @@ context: |
   Represent hardpoints and damage points as editable Blender empties, preserving
   the verified MOD data needed for export; do not assume Max dummy objects and
   Blender empties are structurally equivalent.
-  The user confirmed that rotating the FCA preview +90 degrees about Blender's
-  X axis gives the desired visual orientation. Apply the same transform to FCA
-  geometry and markers; verify broader models and export round trips.
+  Follow the current coordinate convention in docs/user-guide.md for meshes
+  and markers. Verify changes against source models and export round trips.
   Do not impose a BMP-only or game-specific texture-format restriction on
   importer or exporter assignments. Preserve the user's image choice while
   encoding local stems as observed in original MOD files; the artist decides

@@ -1,8 +1,10 @@
 # Project workflow
 
-Use OpenSpec for substantive changes: maintain proposals, specifications, designs, and tasks as appropriate to the work, and update the relevant artifacts as implementation and evidence evolve. Small fixes and documentation edits can be handled directly.
+Use OpenSpec as the single authority for substantive change scope, design and tasks. Update its artifacts as decisions and evidence evolve; handle small fixes and documentation directly when appropriate. For process-only changes, use the installed OpenSpec version's `skip_specs: true` where no product requirement changes.
 
-Use the available Codex Superpowers skills when applicable, alongside OpenSpec. Follow the relevant skill for the current work and keep OpenSpec artifacts aligned with decisions and implementation.
+Use applicable Codex Superpowers practices for implementation, debugging, review and verification. Keep planning in OpenSpec; do not create a second task plan. Follow higher-priority user and platform instructions when a skill's defaults conflict.
+
+Work inline by default. Delegate only when authorized and useful, with focused context, clear file ownership, explicit model and effort, and proportionate verification. See [project workflow](docs/workflow.md) for the model profile, evidence and handoff practices. Inspect Git state and preserve existing work; stage, commit, push, merge or publish only when authorized.
 
 Maintain project notes in the Obsidian vault folder `02 - Projects/Coding Projects/Blender SFC MOD Import Export`, using the available Obsidian skills and CLI. The repository remains the source of truth for code, OpenSpec artifacts, and technical evidence.
 
