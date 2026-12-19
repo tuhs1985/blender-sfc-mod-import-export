@@ -11,6 +11,8 @@ This adapts the user's [reusable workflow strategy](<C:/Users/rober/OneDrive/Doc
 
 ## Working and verification
 
+Use Blender MCP when connected to inspect a live scene, including unsaved edits. Confirm the active scene and objects before editing. For reproducible checks on saved files, use Blender Core and the installed Blender tools to inspect topology, UVs, material nodes and shading. Record the Blender version and whether the evidence came from a live scene or a fresh background import.
+
 Inspect instructions, Git state, relevant entry points, tests and installed tools before changing work. Preserve existing changes and distinguish established facts from hypotheses. Keep approved application scope and user settings intact.
 
 Use the active OpenSpec tasks for substantial changes. Implement coupled work inline, use focused reproductions for bugs, and review an integrated increment independently when warranted and authorized. Verify affected boundaries with meaningful, proportional checks; reuse still-valid evidence. OpenSpec validation checks planning structure, not runtime behavior or user acceptance. Record actual results, unrun checks, assumptions and limits; only complete tasks supported by their required evidence. Update affected operating instructions with the change.

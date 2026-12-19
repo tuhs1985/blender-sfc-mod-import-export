@@ -16,12 +16,16 @@ The read-only tool reports top-level chunk tags, offsets, and payload sizes in t
 
 Add `--geometry` to decode observed `MOD0` records and report vertex, polygon, and material-index counts for every LOD. The Python parser also exposes stored corner indices and UVs. It does not establish coordinate orientation, winding, normal interpretation, or game compatibility.
 
+## Modernization material packs
+
+Use **Material Properties > SFC Modernization** to assign replacements. Export a standalone pack or enable **Include modernization pack** during MOD export. See [pack instructions](docs/user-guide.md#7-modernization-material-packs) and [contract and verification notes](docs/material-packs.md).
+
 ## Experimental Blender importer
 
 The source add-on is in `addon/io_scene_sfc_mod/`; a local installable archive can be created with:
 
 ```powershell
-python -c "from pathlib import Path; from zipfile import ZipFile, ZIP_DEFLATED; p=Path('addon/io_scene_sfc_mod'); Path('output').mkdir(exist_ok=True); z=ZipFile('output/io_scene_sfc_mod.zip','w',ZIP_DEFLATED); [z.write(p/n, 'io_scene_sfc_mod/'+n) for n in ('__init__.py','mod_format.py')]; z.write('docs/user-guide.md', 'io_scene_sfc_mod/USER_GUIDE.md'); z.close()"
+python tools/package_addon.py
 ```
 
 Install the archive through Blender's add-on preferences, enable **Starfleet Command 1/2/OP/3 MOD Import/Export**, then use **File > Import > Starfleet Command 1/2/OP/3 (.mod)**. The import window's **Import Smoothing** option applies stored corner normals by default; turn it off for flat faces. The add-on imports standard models as separate LOD meshes and `_brk` models as separate pieces, with point empties, material slots, diffuse maps and illumination. It has been tested in Blender 5.0.1 with original OP FCA and other local examples; compatibility with every game version remains unverified. Break pieces use matching numbered pivots when present; when absent, origins remain at the model origin without a warning. Blender's shading may differ from the original viewer, including because Blender normalizes stored normals.

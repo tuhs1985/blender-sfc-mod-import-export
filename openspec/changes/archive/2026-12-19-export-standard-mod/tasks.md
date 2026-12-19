@@ -26,9 +26,9 @@
 - [x] 4.1g Prevent protected-folder temporary-file creation from retrying permission errors indefinitely; report the destination error and test in Blender.
 - [x] 4.1c Close the multi-LOD viewer checkout based on the user's acceptance of the MOD Viewer result. The user also confirmed points and diffuse/illumination in game; separate edge-case tests are not required for closeout.
 - [x] 4.2 Resolve the closeout review: allow empty standard meshes, retain the user's unique numbering convention for LODs and break pieces, and document standard ASCII references and the post-smoothing 16-bit vertex limit. The user closed the speculative unknown-geometry question for OP after the installed-model scan found none.
-- [ ] 4.3 When the exporter is finished, prepare a sample for the user's optional OP test; record actual viewer and game results separately.
+- [x] 4.3 Retire the optional final sample at closeout on 2026-12-19. The user reported MOD Viewer success with three FCA LODs and edited meshes, and OP success with the custom FCA, multi-LOD KCA, points and diffuse/illumination maps. The user also confirmed use in the SFC Modernization Project. No new sample or final game run was required.
 - [x] 4.4 Correct the 90-degree forward-axis mismatch using the original Max/SFC conversion for imports, meshes and points. The user declined compatibility with the old conversion. Automated standard, break, point, transform and original-model checks pass; user-facing MOD Viewer validation remains separate.
-- [ ] 4.5 User-directed MOD Viewer validation of the corrected orientation and point placement.
+- [x] 4.5 Close on user acceptance of the axis correction and recorded automated mesh and point transform checks. The earlier in-game point test predates the correction. No separate post-correction viewer check of every point was reported.
 
 ## 5. Review findings
 
@@ -42,6 +42,6 @@
 - [x] 5.8 Document collection selection, separately imported standard and break pairing, and how to avoid ambiguous extra collection membership or duplicate imports. The user chose workflow instructions for now; the underlying selection behavior remains unchanged.
 - [x] 5.9 Create a proper user guide covering installation, import, editing, model collection grouping and naming, standard/break export modes, LOD settings, textures, overwrite choices and viewing export messages. Include the grouping workflow currently documented in the README.
 - [x] 5.10 Move LOD controls into the export browser and show the separate overwrite confirmation only for existing outputs; preserve source distances and propagate user edits through confirmation.
-- [ ] 5.11 User-directed interactive checkout of LOD controls and overwrite-only popup.
+- [x] 5.11 Close on the user's earlier LOD, export mode, overwrite and cancel tests plus automated checks of the revised controls. The user did not separately report a full interactive retest after the fields moved into the file browser.
 - [x] 5.13 Remove the LOD enable checkbox, show distance fields directly and mark dropdown explanation lines as a dashed list.
 - [x] 5.12 Export named points from HardPoints and DamagePoints child collections, including when a grouped point is selected, while preserving points directly in the model collection.

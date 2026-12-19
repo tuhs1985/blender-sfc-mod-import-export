@@ -15,7 +15,7 @@
 
 - [x] 3.1 Run parser tests, Blender integration checks and strict OpenSpec validation; record the results.
 - [x] 3.2 Group imported hardpoints and damage points into separate child collections while preserving other named points and their original order.
-- [ ] 3.3 User-directed Blender check of the grouped points.
+- [x] 3.3 Close grouped-point review on existing evidence. Blender smoke checks cover child collections, selection and point round trips. The user confirmed hardpoints and damage points in OP before regrouping. No separate visual sign-off on the Outliner layout was recorded.
 - [x] 3.4 Restore imported corner-normal directions in Blender, retaining original raw records and flat material shading; check standard and break fixtures and local OP models.
-- [ ] 3.5 User-directed Blender check of imported smoothing and the v0.4.5 export-window changes.
+- [x] 3.5 The user inspected the FCA in Blender, identified deflector and impulse shading differences and accepted the optional Import Smoothing control in v0.4.7. Viewer shading parity remains an open research question. Export UI evidence is recorded in export-standard-mod task 5.11.
 - [x] 3.6 Provide an optional, enabled-by-default import smoothing control; verify standard and break imports and original-data preservation when disabled.

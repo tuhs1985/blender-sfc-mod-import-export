@@ -92,7 +92,7 @@ Check the results in MOD Viewer. The direct-normal option has automated checks, 
 
 The export limit is 65,536 vertices per standard LOD or across the combined break model. Smoothing preparation can split vertices and increase the exported count. A mesh already near 65,000 vertices may exceed the limit after smoothing; one at 65,536 will exceed it if smoothing adds any vertices. Leave room below the limit when using smoothing preparation.
 
-Imported LOD distances are retained. New models start with `0, 100, 200, 300, 400`; when an imported model needs an additional distance, an empty entry is initialized using 100-unit spacing. No texture images are copied into the destination automatically.
+Imported LOD distances are retained. New models start with `0, 100, 200, 300, 400`; when an imported model needs an additional distance, an empty entry is initialized using 100-unit spacing. Classic export leaves all texture files in place. The optional pack exporter copies only selected replacement images into its own folder.
 
 ## 6. Check the result and messages
 
@@ -101,3 +101,33 @@ Open the exported MOD in MOD Viewer to inspect the result. If you need an in-gam
 If Blender reports export warnings, switch an editor area to **Text Editor** and select **SFC MOD Export Warnings** from its text dropdown. Blender may append a number to the name if earlier reports exist. The text lists details such as textures outside the output folder or skipped empty break pieces.
 
 If Blender reports that it cannot write to the destination, choose a folder where you have write access. Protected game installation folders may require different permissions.
+
+## 7. Modernization material packs
+
+Use this optional workflow for the Unreal wrapper. Leave the original colour and illumination textures connected to the Blender shader. The pack controls refer to separate image files on disk. They do not change the viewport shader.
+
+### Prepare the ship
+
+1. Import an existing ship, or create a new one with its classic textures saved on disk. Select a ship mesh and select a material slot in **Material Properties**.
+2. Open **SFC Modernization**. Check the two classic image names. Assign any replacement files using the folder buttons beside **HD colour**, **HD illumination** and **Roughness**. Repeat for other materials as needed. Save your image edits to disk first.
+3. In **Scene pack settings**, enter a **Pack ID** such as `fca-hd` and a **Version** such as `1`. Use lowercase letters, digits, dashes, dots or underscores for the ID. Start with a letter or number. These settings apply to the whole scene.
+4. For an installed ship with images under `Assets/Models`, leave **Game folder** blank. For a staged ship, enter its eventual folder under that directory, for example `fca` or `myships/refit`. Use the exact classic image files you intend to install. If you change ships, check this scene setting again.
+
+Use opaque replacement images. PNG is a good starting point. Roughness must be opaque grayscale, with the same pixel dimensions as the replacement colour image, or the classic colour image if there is no replacement. A roughness map targets the classic diffuse file. Leave it blank to let the wrapper handle roughness. The current pack format has no normal, metallic or AO image overrides.
+
+Every use of the same original texture shares a replacement, including across LODs and debris. One assignment is enough. If two materials specify different files for the same target and role, choose one and clear the other assignment. A single original used for colour and illumination gets the same image override in both roles.
+
+### Export a pack
+
+- **Existing ship** — choose **File > Export > SFC Modernization Material Pack**. Select the parent folder that should contain `mods`. The exporter considers the selected ship and matching break model. It writes no MOD files.
+- **New ship** — use the usual MOD export, select the desired output mode, and enable **Include modernization pack**. The pack goes under the MOD destination directory. You can do this before installing the ship. If the pack is incomplete, switch the option off to export just the classic model.
+
+For example, choosing `C:\SFC-Staging` and ID `fca-hd` produces `C:\SFC-Staging\mods\fca-hd\mod.json` and the selected replacement images. Filenames are derived from checksums so a changed image gets a new file. Original files are untouched. Old pack images are retained. Use a fresh ID for a separate edition.
+
+Review any overwrite checkboxes. Declining the manifest leaves the existing pack intact. Combined export includes only selected model outputs. If you decline all model outputs, use standalone export to update just the pack. Cancel writes nothing. A new manifest lists the current assignments for the selected ship, so use separate IDs for unrelated ships.
+
+### Load and use a pack
+
+Select the ship, set **Game folder** if needed, then choose **File > Import > SFC Modernization Material Pack** and open its `mod.json`. Matching assignments fill the replacement fields. Unmatched fields retain their prior values. If the original files have changed, reimport the intended classic ship and rebuild the pack from the correct files.
+
+Install the classic model and its original textures separately. Place the complete pack directory under the wrapper's `mods` folder. Enable the pack and run the wrapper's enhancement build before starting a new session. Use **Lit** shading with roughness maps enabled to see authored roughness. The last valid enabled override for a target and kind wins. Manual inspector edits take precedence. Blender does not activate packs or modify the game installation.

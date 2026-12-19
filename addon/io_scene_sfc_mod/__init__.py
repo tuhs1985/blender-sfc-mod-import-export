@@ -1,7 +1,7 @@
 bl_info = {
     'name': 'Starfleet Command 1/2/OP/3 MOD Import/Export',
     'author': 'SFC MOD project',
-    'version': (0, 4, 7),
+    'version': (0, 5, 1),
     'blender': (4, 3, 0),
     'location': 'File > Import',
     'description': 'Import and conservatively export Starfleet Command MOD models (experimental)',
@@ -22,6 +22,7 @@ import bmesh
 from mathutils import Matrix, Vector
 from bpy.props import BoolProperty, EnumProperty, StringProperty, FloatVectorProperty, IntProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper
+from . import pack_ui, material_pack
 from .mod_format import inspect, parse_model, group_break_polygons, combine_break_geometry, rewrite_geometry, rewrite_records, texture_stem_collisions, write_chunk, write_geometry, recalculate_normals, update_lod_distances
 
 
@@ -79,6 +80,22 @@ def find_material_shader(material):
         if result:
             return result
     return next((node for node in nodes if node.type == 'BSDF_PRINCIPLED'), None)
+
+
+def find_image(socket, excluded=None, seen=None):
+    seen = seen if seen is not None else set()
+    for link in socket.links:
+        node = link.from_node
+        if node.as_pointer() in seen:
+            continue
+        seen.add(node.as_pointer())
+        if node.type == 'TEX_IMAGE' and node.image and node.image != excluded:
+            return node.image
+        for child in node.inputs:
+            found = find_image(child, excluded, seen)
+            if found:
+                return found
+    return None
 
 
 def mesh_has_faces(context, obj):
@@ -188,6 +205,7 @@ def import_model(context, filepath, import_smoothing=True):
     collection['mod_source_zlib_base64'] = base64.b64encode(zlib.compress(source_bytes)).decode('ascii')
     collection['mod_source_filename'] = path.name
     materials = []
+    original_hashes = {}
     def texture(reference):
         filename = reference.replace('\\', '/').rsplit('/', 1)[-1]
         exact = [p for p in available if p.name.casefold() == filename.casefold()]
@@ -212,6 +230,7 @@ def import_model(context, filepath, import_smoothing=True):
             if source['diffuse']:
                 mat['mod_diffuse_stem'] = source['diffuse']
                 image = texture(source['diffuse'])
+                pack_ui.remember(mat, 'diffuse', image, original_hashes)
                 mat['mod_diffuse_loaded'] = bool(image)
                 if image:
                     diffuse = mat.node_tree.nodes.new('ShaderNodeTexImage')
@@ -221,6 +240,7 @@ def import_model(context, filepath, import_smoothing=True):
             if source['illumination']:
                 mat['mod_illumination_stem'] = source['illumination']
                 image = texture(source['illumination'])
+                pack_ui.remember(mat, 'illumination', image, original_hashes)
                 mat['mod_illumination_loaded'] = bool(image)
                 if image:
                     image.colorspace_settings.name = 'Non-Color'
@@ -316,7 +336,7 @@ def prepare_standard_export(collection, destination, split_angle=None, direct_no
 
 class IMPORT_OT_sfc_mod(bpy.types.Operator, ImportHelper):
     bl_idname = 'import_scene.sfc_mod'
-    bl_label = 'Import SFC 1/2/OP/3 MOD'
+    bl_label = 'Import SFC MOD'
     filename_ext = '.mod'
     filter_glob: StringProperty(default='*.mod;*.MOD', options={'HIDDEN'})
     import_smoothing: BoolProperty(
@@ -380,21 +400,6 @@ def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_a
         strings.extend(value.encode('ascii') + b'\0')
         return offset
 
-    def image_in_socket(socket, seen=None, exclude=None):
-        seen = seen or set()
-        for link in socket.links:
-            node = link.from_node
-            if node.as_pointer() in seen:
-                continue
-            seen.add(node.as_pointer())
-            if node.type == 'TEX_IMAGE' and node.image and node.image != exclude:
-                return node.image
-            for child in node.inputs:
-                found = image_in_socket(child, seen, exclude)
-                if found:
-                    return found
-        return None
-
     def image_offset(image):
         if not image:
             return None
@@ -414,10 +419,10 @@ def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_a
         if mat and mat.use_nodes:
             shader = find_material_shader(mat)
             if shader:
-                diffuse = image_in_socket(shader.inputs['Base Color'])
-                illumination = image_in_socket(shader.inputs['Emission Color'], exclude=diffuse)
+                diffuse = find_image(shader.inputs['Base Color'])
+                illumination = find_image(shader.inputs['Emission Color'], excluded=diffuse)
                 if illumination is None:
-                    illumination = image_in_socket(shader.inputs['Emission Color'])
+                    illumination = find_image(shader.inputs['Emission Color'])
         diffuse_offset = image_offset(diffuse)
         illumination_offset = image_offset(illumination)
         flags = (1 if diffuse_offset is not None else 0) | (0x20 if illumination_offset is not None else 0)
@@ -451,6 +456,41 @@ def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_a
 
 def prepare_break_export(context, collection, destination, split_angle=None, direct_normals=False):
     return prepare_imported_export(context, collection, destination, break_mode=True, split_angle=split_angle, direct_normals=direct_normals)
+
+
+def retained_break_geometry(original, numbered, material_index):
+    """Preserve original order and float records when import-local geometry still matches."""
+    groups = group_break_polygons(original)
+    if set(groups) != {number for number, _, _ in numbered}:
+        return None
+    for number, obj, source_index in numbered:
+        mesh = obj.data
+        pivot = Vector(obj.get('mod_pivot_position', (0., 0., 0.)))
+        if (source_index != number or obj.parent or obj.constraints or obj.modifiers or mesh.shape_keys
+                or obj.rotation_mode != 'XYZ' or tuple(obj.rotation_euler) != import_rotation()
+                or tuple(obj.location) != from_mod_coordinates(pivot)
+                or tuple(obj.scale) != (1., 1., 1.) or tuple(obj.delta_scale) != (1., 1., 1.)
+                or any(obj.delta_location) or any(obj.delta_rotation_euler)):
+            return None
+        polygons = groups[number]
+        indices = sorted({corner['index'] for poly in polygons for corner in poly['corners']})
+        if len(mesh.vertices) != len(indices) or len(mesh.polygons) != len(polygons):
+            return None
+        # Mirror the import subtraction exactly. A world-space rotation and translation
+        # can round even untouched coordinates and cause an unwanted radius rewrite.
+        for vertex, index in zip(mesh.vertices, indices):
+            if tuple(vertex.co) != tuple(Vector(original['vertices'][index]) - pivot):
+                return None
+        slots = list(mesh.materials) or [None]
+        uv = mesh.uv_layers.active
+        for face, poly in zip(mesh.polygons, polygons):
+            if len(face.vertices) != 3 or any(indices[v] != poly['corners'][i]['index']
+                                              for v, i in zip(face.vertices, (1, 0, 2))):
+                return None
+            poly['material'] = material_index(slots[face.material_index])
+            for loop, i in zip(face.loop_indices, (1, 0, 2)):
+                poly['corners'][i]['uv'] = tuple(uv.data[loop].uv) if uv else (0., 0.)
+    return original
 
 
 def prepare_imported_export(context, collection, destination, break_mode, split_angle=None, direct_normals=False):
@@ -515,21 +555,6 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
         end = strings_chunk.find(b'\0', offset)
         return end >= 0 and strings_chunk[offset:end] == value.encode('ascii')
 
-    def find_image(socket, excluded=None, seen=None):
-        seen = seen if seen is not None else set()
-        for link in socket.links:
-            node = link.from_node
-            if node.as_pointer() in seen:
-                continue
-            seen.add(node.as_pointer())
-            if node.type == 'TEX_IMAGE' and node.image and node.image != excluded:
-                return node.image
-            for child in node.inputs:
-                found = find_image(child, excluded, seen)
-                if found:
-                    return found
-        return None
-
     material_data = bytearray()
     for mat in materials:
         old_raw = bytes.fromhex(mat.get('mod_record_hex', '')) if mat else b''
@@ -587,10 +612,17 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
                 return index
         raise ValueError('Mesh uses a material outside its slots')
     if break_mode:
-        geometries = [(number, authored_geometry(context, obj, material_index, split_angle=split_angle, direct_normals=direct_normals)) for number, obj, _ in numbered]
-        geometries = [combine_break_geometry(geometries)]
-        if direct_normals:
-            geometries[0]['_normals_supplied'] = True
+        retained = None
+        if split_angle is None and not direct_normals:
+            retained = retained_break_geometry(model['meshes'][0], numbered, material_index)
+        if retained is None:
+            evaluated = [(number, authored_geometry(context, obj, material_index,
+                                                     split_angle=split_angle, direct_normals=direct_normals))
+                         for number, obj, _ in numbered]
+            retained = combine_break_geometry(evaluated)
+            if direct_normals:
+                retained['_normals_supplied'] = True
+        geometries = [retained]
     else:
         geometries = []
         for _, obj, source_index in numbered:
@@ -924,10 +956,64 @@ def initial_lod_settings(context, active):
     return struct.unpack_from('<I', standard, 16)[0], struct.unpack_from('<5f', standard, 24)
 
 
+def request_export(operator, context, paths, pack_root=None):
+    active = context.active_object
+    if not active:
+        raise ValueError('Select a ship to export')
+    if pack_root is not None:
+        folder = material_pack.pack_folder(pack_root, context.scene.sfc_pack.pack_id)
+        paths['pack'] = material_pack.safe(folder / 'mod.json')
+    state = {'active': active.name, 'paths': {k: str(v) for k, v in paths.items()},
+             'snapshots': {str(p): destination_snapshot(p) for p in paths.values()}}
+    if hasattr(operator, 'output_mode'):
+        state.update(include_empty_break_warnings=operator.output_mode != 'STANDARD',
+                     smoothing_mode=operator.smoothing_mode,
+                     has_distances=operator.properties.is_property_set('distances'),
+                     distances=list(operator.distances))
+    if any(snap is not None for snap in state['snapshots'].values()):
+        if bpy.app.background:
+            raise ValueError('Overwrite confirmation requires an interactive Blender session')
+        result = bpy.ops.export_scene.sfc_mod_confirm('INVOKE_DEFAULT', payload=json.dumps(state))
+        return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
+    return finish_export(operator, context, state)
+
+
+def finish_export(operator, context, state):
+    active = bpy.data.objects.get(state['active'])
+    snapshots = state['snapshots']
+    paths = {kind: Path(name) for kind, name in state['paths'].items()
+             if snapshots[name] is None or getattr(operator, 'overwrite_' + kind)}
+    manifest = paths.pop('pack', None)
+    standalone = set(state['paths']) == {'pack'}
+    if not paths and not (manifest and standalone):
+        operator.report({'INFO'}, 'No files selected for export')
+        return {'CANCELLED'}
+    outputs, warnings = {}, []
+    if paths:
+        smoothing = state.get('smoothing_mode', 'KEEP')
+        outputs, warnings = prepare_selected_outputs(
+            context, active, paths, state.get('include_empty_break_warnings', False),
+            split_angle='BLENDER' if smoothing == 'SPLIT' else None, direct_normals=smoothing == 'DIRECT')
+        if state.get('has_distances') and 'standard' in paths:
+            path = paths['standard']
+            outputs[path] = update_lod_distances(outputs[path], distances=state['distances'])
+    if manifest:
+        kinds = ('standard', 'break') if standalone else tuple(paths)
+        assets = pack_ui.prepare(context, active, kinds, manifest.parent)
+        for path in assets:
+            snapshots.setdefault(str(path), None)
+        material_pack.safe(manifest.parent).mkdir(parents=True, exist_ok=True)
+        outputs.update(assets)
+    write_export_outputs(outputs, snapshots)
+    report_export_warnings(operator, warnings)
+    return {'FINISHED'}
+
+
 class EXPORT_OT_sfc_mod_confirm(bpy.types.Operator):
     bl_idname = 'export_scene.sfc_mod_confirm'
-    bl_label = 'Confirm MOD Overwrite'
+    bl_label = 'Confirm SFC Overwrite'
     payload: StringProperty(options={'HIDDEN'})
+    overwrite_pack: BoolProperty(name='Overwrite pack manifest', default=True)
     overwrite_standard: BoolProperty(name='Overwrite standard model', default=True)
     overwrite_break: BoolProperty(name='Overwrite break model', default=True)
 
@@ -939,27 +1025,13 @@ class EXPORT_OT_sfc_mod_confirm(bpy.types.Operator):
         self.layout.label(text='Select existing files to overwrite:')
         for kind, name in state['paths'].items():
             if state['snapshots'][name] is not None:
-                self.layout.prop(self, 'overwrite_' + kind, text='Overwrite ' + Path(name).name)
+                label = str(Path(name).relative_to(Path(name).parent.parent)) if kind == 'pack' else Path(name).name
+                self.layout.prop(self, 'overwrite_' + kind, text='Overwrite ' + label)
 
     def execute(self, context):
         try:
             state = json.loads(self.payload)
-            active = bpy.data.objects.get(state['active'])
-            paths = {kind: Path(name) for kind, name in state['paths'].items()
-                     if state['snapshots'][name] is None or getattr(self, 'overwrite_' + kind)}
-            if not paths:
-                self.report({'INFO'}, 'No files selected for export')
-                return {'CANCELLED'}
-            smoothing = state.get('smoothing_mode', 'KEEP')
-            outputs, warnings = prepare_selected_outputs(context, active, paths, state.get('include_empty_break_warnings', False),
-                                                       split_angle='BLENDER' if smoothing == 'SPLIT' else None,
-                                                       direct_normals=smoothing == 'DIRECT')
-            if state.get('has_distances', False) and 'standard' in paths:
-                path = paths['standard']
-                outputs[path] = update_lod_distances(outputs[path], distances=state['distances'])
-            write_export_outputs(outputs, state['snapshots'])
-            report_export_warnings(self, warnings)
-            return {'FINISHED'}
+            return finish_export(self, context, state)
         except Exception as exc:
             self.report({'ERROR'}, f'MOD export failed: {exc}')
             return {'CANCELLED'}
@@ -967,10 +1039,11 @@ class EXPORT_OT_sfc_mod_confirm(bpy.types.Operator):
 
 class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
     bl_idname = 'export_scene.sfc_mod'
-    bl_label = 'Export SFC 1/2/OP/3 MOD (experimental)'
+    bl_label = 'Export SFC MOD'
     filename_ext = '.mod'
     filter_glob: StringProperty(default='*.mod', options={'HIDDEN'})
     check_existing: BoolProperty(default=False, options={'HIDDEN'})
+    include_pack: BoolProperty(name='Include modernization pack', default=False, options={'SKIP_SAVE'})
     output_mode: EnumProperty(name='Output', items=[('AUTO', 'Auto', ''), ('STANDARD', 'Standard Model Only', ''), ('BREAK', 'Break Model Only', '')], default='AUTO')
     smoothing_mode: EnumProperty(name='Smoothing', items=[('KEEP', 'Keep Current Export', 'Keep existing export behavior'),
                                                          ('DIRECT', 'Direct Corner Normals', 'Export Blender corner normals without splitting vertices'),
@@ -992,10 +1065,14 @@ class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
         self.layout.label(text='- Auto: both, if available')
         self.layout.label(text='- Standard: ship and LODs')
         self.layout.label(text='- Break: debris pieces')
-        self.layout.prop(self, 'smoothing_mode')
+        self.layout.label(text='Smoothing')
+        self.layout.prop(self, 'smoothing_mode', text='')
         self.layout.label(text='- Current: keep existing export')
         self.layout.label(text='- Direct: use Blender normals')
         self.layout.label(text='- Split: detach shading edges')
+        self.layout.prop(self, 'include_pack')
+        if self.include_pack:
+            pack_ui.draw_settings(self.layout.box(), context)
         if self.output_mode != 'BREAK':
             if self.lod_count > 1:
                 self.layout.label(text='LOD switching distances:')
@@ -1010,22 +1087,7 @@ class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
                 report_export_warnings(self, [f'Skipped empty break piece: {name}' for name in choices['_skipped_break']])
                 return {'CANCELLED'}
             paths = output_paths(self.filepath, self.output_mode, 'standard' in choices, 'break' in choices)
-            snapshots = {str(path): destination_snapshot(path) for path in paths.values()}
-            if any(snapshot is not None for snapshot in snapshots.values()):
-                if bpy.app.background:
-                    raise ValueError('Overwrite confirmation requires an interactive Blender session')
-                payload = json.dumps({'active': active.name, 'paths': {k: str(v) for k, v in paths.items()}, 'snapshots': snapshots, 'include_empty_break_warnings': self.output_mode != 'STANDARD', 'smoothing_mode': self.smoothing_mode, 'has_distances': self.properties.is_property_set('distances'), 'distances': list(self.distances)})
-                result = bpy.ops.export_scene.sfc_mod_confirm('INVOKE_DEFAULT', payload=payload)
-                return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
-            outputs, warnings = prepare_selected_outputs(context, active, paths, self.output_mode != 'STANDARD',
-                                                        split_angle='BLENDER' if self.smoothing_mode == 'SPLIT' else None,
-                                                        direct_normals=self.smoothing_mode == 'DIRECT')
-            if self.properties.is_property_set('distances') and 'standard' in paths:
-                path = paths['standard']
-                outputs[path] = update_lod_distances(outputs[path], distances=self.distances)
-            write_export_outputs(outputs, snapshots)
-            report_export_warnings(self, warnings)
-            return {'FINISHED'}
+            return request_export(self, context, paths, Path(self.filepath).parent if self.include_pack else None)
         except Exception as exc:
             message = (f'Cannot write to {Path(self.filepath).parent}; choose a folder where you can save files'
                        if isinstance(exc, PermissionError) else str(exc))
@@ -1035,13 +1097,16 @@ class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
 
 def menu_import(self, context):
     self.layout.operator(IMPORT_OT_sfc_mod.bl_idname, text='Starfleet Command 1/2/OP/3 (.mod)')
+    self.layout.operator(pack_ui.IMPORT_OT_sfc_material_pack.bl_idname, text='SFC Modernization Material Pack')
 
 
 def menu_export(self, context):
     self.layout.operator(EXPORT_OT_sfc_mod.bl_idname, text='Starfleet Command 1/2/OP/3 (.mod)')
+    self.layout.operator(pack_ui.EXPORT_OT_sfc_material_pack.bl_idname, text='SFC Modernization Material Pack')
 
 
 def register():
+    pack_ui.register()
     bpy.utils.register_class(IMPORT_OT_sfc_mod)
     bpy.utils.register_class(EXPORT_OT_sfc_mod_confirm)
     bpy.utils.register_class(EXPORT_OT_sfc_mod)
@@ -1050,6 +1115,7 @@ def register():
 
 
 def unregister():
+    pack_ui.unregister()
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
     bpy.utils.unregister_class(EXPORT_OT_sfc_mod)

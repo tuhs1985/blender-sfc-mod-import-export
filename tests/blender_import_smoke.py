@@ -195,16 +195,18 @@ class ExportLayoutRecorder:
     def prop(self, owner, name, **kwargs):
         self.properties.append(name)
 layout = ExportLayoutRecorder()
-addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': layout, 'output_mode': 'AUTO', 'lod_count': 3})(), None)
-assert layout.properties == ['output_mode', 'smoothing_mode', 'distances', 'distances']
+addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': layout, 'output_mode': 'AUTO', 'lod_count': 3, 'include_pack': False})(), None)
+assert layout.properties == ['output_mode', 'smoothing_mode', 'include_pack', 'distances', 'distances']
 assert any('Auto' in text for text in layout.labels)
 assert any('Standard' in text for text in layout.labels)
 assert any('Break' in text for text in layout.labels)
 assert all(text.startswith('- ') for text in layout.labels if any(word in text for word in ('Auto:', 'Standard:', 'Break:', 'Current:', 'Direct:', 'Split:')))
 break_layout = ExportLayoutRecorder()
-addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': break_layout, 'output_mode': 'BREAK', 'lod_count': 3})(), None)
+addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': break_layout, 'output_mode': 'BREAK', 'lod_count': 3, 'include_pack': False})(), None)
 assert 'distances' not in break_layout.properties
 confirm_properties = bpy.ops.export_scene.sfc_mod_confirm.get_rna_type().properties
+assert confirm_properties['overwrite_pack'].default is True
+assert not bpy.ops.export_scene.sfc_mod.get_rna_type().properties['include_pack'].default
 assert confirm_properties['overwrite_standard'].default is True
 assert confirm_properties['overwrite_break'].default is True
 assert 'modify_distances' not in confirm_properties
@@ -757,7 +759,7 @@ with tempfile.TemporaryDirectory() as folder:
     print('PASS break piece without pivot')
     pivot_strings = b'object01pivot\0hull\0hulli\0'
     pivot_material = struct.pack('<9I', 0x21, 0, 0, 0, 0, 0, 14, 0, 19)
-    pivot_body = bytes(36) + chunk(b'STRS', pivot_strings) + chunk(b'PNTS', points) + chunk(b'MATS', pivot_material) + chunk(b'MOD0', geometry)
+    pivot_body = struct.pack('<If28x', 0, 8.44) + chunk(b'STRS', pivot_strings) + chunk(b'PNTS', points) + chunk(b'MATS', pivot_material) + chunk(b'MOD0', geometry)
     break_path.write_bytes(b'MDLS' + struct.pack('<I', len(pivot_body)) + pivot_body)
     before = set(bpy.data.objects)
     warnings = addon.import_model(bpy.context, str(break_path))
@@ -765,7 +767,22 @@ with tempfile.TemporaryDirectory() as folder:
     assert piece['mod_pivot_name'] == 'object01pivot'
     assert tuple(piece.location) == (-3.0, -1.0, 2.0)
     assert not any('pivot' in warning for warning in warnings)
-    print('PASS numbered break pivot')
+    pivot_collection = piece.users_collection[0]
+    def export_pivot():
+        return addon.prepare_break_export(bpy.context, pivot_collection, break_path)[0]
+    untouched = export_pivot()
+    assert untouched[12:16] == break_path.read_bytes()[12:16], 'Untouched break radius changed'
+    assert addon.parse_model(untouched)['meshes'] == addon.parse_model(break_path.read_bytes())['meshes']
+    piece.data.uv_layers.active.data[0].uv = (0.125, 0.375)
+    uv_edit = export_pivot()
+    assert uv_edit[12:16] == untouched[12:16]
+    assert addon.parse_model(uv_edit)['meshes'][0]['polygons'][0]['corners'][1]['uv'] == (0.125, 0.375)
+    piece.data.vertices[1].co.x += 12
+    assert struct.unpack_from('<f', export_pivot(), 12)[0] > 11
+    piece.data.vertices[1].co.x -= 12
+    piece.location.x += 15
+    assert struct.unpack_from('<f', export_pivot(), 12)[0] > 14
+    print('PASS numbered break pivot, preserved radius and real edits')
     blend_file = str(Path(folder) / 'metadata.blend')
     bpy.ops.wm.save_as_mainfile(filepath=blend_file)
     bpy.ops.wm.open_mainfile(filepath=blend_file)
