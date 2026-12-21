@@ -1,10 +1,10 @@
 bl_info = {
     'name': 'Starfleet Command 1/2/OP/3 MOD Import/Export',
     'author': 'SFC MOD project',
-    'version': (0, 6, 3),
+    'version': (1, 0, 0),
     'blender': (4, 3, 0),
     'location': 'File > Import',
-    'description': 'Import and conservatively export Starfleet Command MOD models (experimental)',
+    'description': 'Import and export Starfleet Command: Orion Pirates MOD models',
     'category': 'Import-Export',
 }
 
@@ -14,16 +14,20 @@ import json
 import os
 import re
 import struct
+import shutil
 import uuid
 import zlib
 from pathlib import Path
 import bpy
-import bmesh
 from mathutils import Matrix, Vector
 from bpy.props import BoolProperty, EnumProperty, StringProperty, FloatVectorProperty, IntProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper
-from . import pack_ui, material_pack, quads
-from .mod_format import inspect, parse_model, group_break_polygons, combine_break_geometry, rewrite_geometry, rewrite_records, texture_stem_collisions, write_chunk, write_geometry, recalculate_normals, update_lod_distances
+from . import quads, weld, export_review, editing, editing_mesh, smoothing
+from .edition import WITH_PACK
+
+if WITH_PACK:
+    from . import pack_ui, material_pack
+from .mod_format import inspect, parse_model, group_break_polygons, combine_break_geometry, rewrite_geometry, rewrite_records as rewrite_records, texture_stem_collisions, write_chunk, write_geometry, recalculate_normals, update_lod_distances
 
 
 def from_mod_coordinates(position):
@@ -181,7 +185,7 @@ def apply_imported_normals(mesh, faces, materials):
     mesh.update()
 
 
-def import_model(context, filepath, import_smoothing=True, restore_quads=False):
+def import_model(context, filepath, import_smoothing=True, restore_quads=False, smoothing_mode=None, report=None):
     path = Path(filepath)
     is_break = path.stem.casefold().endswith('_brk')
     source_bytes = path.read_bytes()
@@ -189,6 +193,22 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
     if is_break and len(model['meshes']) != 1:
         raise ValueError('Break model must contain one geometry chunk')
     groups = group_break_polygons(model['meshes'][0]) if is_break else None
+    mode = smoothing_mode or ('ORIGINAL' if import_smoothing else 'FLAT')
+    if mode not in {'AUTO', 'SAVED', 'RECONSTRUCT', 'ORIGINAL', 'FLAT'}:
+        raise ValueError('Unknown import smoothing choice')
+    saved = None
+    warnings = []
+    if restore_quads or mode in {'AUTO', 'SAVED'}:
+        try:
+            saved = editing.read(path, source_bytes, is_break, editing_mesh.parts(model, is_break))
+        except (OSError, ValueError) as exc:
+            if mode == 'SAVED':
+                raise ValueError(f'Cannot restore saved smoothing. {exc}') from exc
+            warnings.append(f'Ignored {editing.companion(path).name}. {exc}')
+    if mode == 'SAVED' and saved is None:
+        raise ValueError(f'Missing {editing.companion(path).name}. Choose Automatic or another smoothing mode.')
+    if mode == 'AUTO':
+        mode = 'SAVED' if saved is not None else 'RECONSTRUCT'
     pivots = {}
     if is_break:
         for point in model['points']:
@@ -199,8 +219,10 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
                     raise ValueError('Duplicate numbered break pivot')
                 pivots[key] = point
     available = [p for p in path.parent.iterdir() if p.is_file()]
-    warnings = []
     collection = bpy.data.collections.new(f'SFC MOD: {path.stem}')
+    collection['mod_smoothing'] = mode
+    collection['mod_saved_quads'] = restore_quads and saved is not None
+    collection['mod_import_id'] = uuid.uuid4().hex
     context.scene.collection.children.link(collection)
     collection['mod_source_zlib_base64'] = base64.b64encode(zlib.compress(source_bytes)).decode('ascii')
     collection['mod_source_filename'] = path.name
@@ -230,7 +252,8 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
             if source['diffuse']:
                 mat['mod_diffuse_stem'] = source['diffuse']
                 image = texture(source['diffuse'])
-                pack_ui.remember(mat, 'diffuse', image, original_hashes)
+                if WITH_PACK:
+                    pack_ui.remember(mat, 'diffuse', image, original_hashes)
                 mat['mod_diffuse_loaded'] = bool(image)
                 if image:
                     diffuse = mat.node_tree.nodes.new('ShaderNodeTexImage')
@@ -240,7 +263,8 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
             if source['illumination']:
                 mat['mod_illumination_stem'] = source['illumination']
                 image = texture(source['illumination'])
-                pack_ui.remember(mat, 'illumination', image, original_hashes)
+                if WITH_PACK:
+                    pack_ui.remember(mat, 'illumination', image, original_hashes)
                 mat['mod_illumination_loaded'] = bool(image)
                 if image:
                     image.colorspace_settings.name = 'Non-Color'
@@ -262,9 +286,12 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
                      for group, polys in sorted(groups.items())]
         else:
             parts = [(number, source, None) for number, source in enumerate(model['meshes'], 1)]
+        collection['mod_source_numbers'] = [n - 1 for n, _, _ in parts]
+        collection['mod_source_counts'] = [len(m['vertices']) for m in model['meshes']]
         for number, source, pivot in parts:
             name = f'{path.stem}_{number}'
             mesh = bpy.data.meshes.new(name)
+            mesh['mod_import_id'] = collection['mod_import_id']
             mesh['mod_polygon_records'] = json.dumps([
                 (p['raw_header'] + b''.join(c['raw'] for c in p['corners'])).hex()
                 for p in source['polygons']
@@ -272,7 +299,16 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
             used = sorted({c['index'] for p in source['polygons'] for c in p['corners']}) if is_break else list(range(len(source['vertices'])))
             remap = {old: new for new, old in enumerate(used)}
             origin = Vector(pivot['position']) if pivot else Vector((0, 0, 0))
-            pairs = quads.find_pairs(source['vertices'], source['polygons']) if restore_quads else []
+            rows = saved[number-1] if saved is not None else None
+            if mode == 'SAVED':
+                original_count = len(used)
+                used, remap = editing_mesh.saved_vertices(rows, source['polygons'], used)
+                if len(used) != original_count:
+                    mesh['mod_welded'] = True
+            pairs = []
+            if restore_quads:
+                pairs = ([(i, row.partner) for i, row in enumerate(rows) if row.partner > i]
+                         if rows is not None else quads.find_pairs(source['vertices'], source['polygons']))
             if pairs or any(len(p['corners']) == 4 for p in source['polygons']):
                 mesh['mod_quad_pairs'] = json.dumps(pairs)
             layout = list(quads.layout(source['polygons'], pairs))
@@ -303,11 +339,19 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
                 face.material_index = source['polygons'][ids[0]]['material']
                 for loop, corner in zip(face.loop_indices, corners):
                     uv.data[loop].uv = corner['uv']
-            if import_smoothing:
+            if mode == 'SAVED':
+                editing_mesh.restore(mesh, rows, source['polygons'], layout)
+            elif mode in {'ORIGINAL', 'RECONSTRUCT'}:
                 apply_imported_normals(mesh, layout, model['materials'])
             else:
                 for face in mesh.polygons:
                     face.use_smooth = False
+            if mode == 'RECONSTRUCT':
+                rebuilt = smoothing.reconstruct(mesh, source, used)
+                if rebuilt != mesh:
+                    bpy.data.meshes.remove(mesh)
+                    mesh = rebuilt
+                    mesh.name = name
             obj = bpy.data.objects.new(mesh.name, mesh)
             collection.objects.link(obj)
             obj.rotation_euler = import_rotation()
@@ -321,6 +365,7 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
             else:
                 obj['mod_lod_index'] = number - 1
                 obj.hide_set(number != 1)
+            export_review.remember(obj, number - 1)
         point_groups = {}
         for point_index, point in enumerate(model['points']):
             obj = bpy.data.objects.new(point['name'], None)
@@ -347,11 +392,109 @@ def import_model(context, filepath, import_smoothing=True, restore_quads=False):
             bpy.data.collections.remove(child)
         bpy.data.collections.remove(collection)
         raise
+    if report:
+        message = {'RECONSTRUCT': 'Reconstructed smoothing. Estimated edges may need manual correction.',
+                   'SAVED': 'Restored saved smoothing.', 'FLAT': 'Imported flat faces.',
+                   'ORIGINAL': 'Preserved original MOD normals.'}[mode]
+        if restore_quads:
+            message += ' Used saved quad pairs.' if saved is not None else ' Estimated quad pairs.'
+        report(message)
     return warnings
 
 
-def prepare_standard_export(collection, destination, split_angle=None, direct_normals=False):
-    return prepare_imported_export(bpy.context, collection, destination, break_mode=False, split_angle=split_angle, direct_normals=direct_normals)
+def prepare_standard_export(collection, destination, split_angle=None, direct_normals=False, capture=None):
+    return prepare_imported_export(bpy.context, collection, destination, break_mode=False, split_angle=split_angle, direct_normals=direct_normals, capture=capture)
+
+
+IMPORT_MODES = (
+    ('AUTO', 'Automatic', 'Use saved smoothing when valid, otherwise reconstruct'),
+    ('SAVED', 'Restore Saved Smoothing', 'Restore saved edges, face shading and custom normals'),
+    ('RECONSTRUCT', 'Reconstruct Smoothing', 'Weld safe seams and recover editable sharp edges'),
+    ('ORIGINAL', 'Preserve Original Normals', 'Use shading stored in the MOD'),
+    ('FLAT', 'Flat', 'Shade each face separately'),
+)
+
+
+EXPORT_MODES = (
+    ('DIRECT', 'Blender Normals', 'Write evaluated corner normals without splitting vertices'),
+    ('SPLIT', 'Split Surfaces', 'Detach shading boundaries and regenerate normals'),
+    ('KEEP', 'Preserve Original', 'Keep compatible imported shading and triangle records'),
+)
+
+
+def preferences(context):
+    addon = context.preferences.addons.get(__package__)
+    return addon.preferences if addon else None
+
+
+class SFC_MOD_OT_restore_defaults(bpy.types.Operator):
+    bl_idname = 'sfc_mod.restore_defaults'
+    bl_label = 'Restore Defaults'
+    bl_description = 'Reset only the five SFC MOD import and export defaults'
+
+    def execute(self, context):
+        prefs = preferences(context)
+        for key in ('use_saved_settings', 'import_mode', 'restore_quads', 'export_mode', 'save_metadata'):
+            prefs.property_unset(key)
+        context.preferences.is_dirty = True
+        return {'FINISHED'}
+
+
+class SFC_MOD_Preferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+    use_saved_settings: BoolProperty(
+        name='Use Saved Settings when available', default=True,
+        description='Select saved smoothing and quads together for a matching .sfcmeta file',
+    )
+    import_mode: EnumProperty(name='Import Smoothing', items=IMPORT_MODES, default='AUTO')
+    restore_quads: BoolProperty(name='Restore Quads', default=True,
+                                description='Attempt to restore original model quads')
+    export_mode: EnumProperty(name='Export Smoothing', items=EXPORT_MODES, default='DIRECT')
+    save_metadata: BoolProperty(name='Save .sfcmeta', default=True,
+                                description='Save editing data beside each exported model')
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.label(text='Full Edition' if WITH_PACK else 'Standard Edition')
+        col.label(text='Import')
+        col.prop(self, 'use_saved_settings')
+        col.label(text='A match selects saved smoothing and quads together.')
+        col.prop(self, 'import_mode')
+        col.prop(self, 'restore_quads')
+        col.separator()
+        col.label(text='Export')
+        col.prop(self, 'export_mode')
+        col.prop(self, 'save_metadata')
+        col.separator()
+        col.operator('sfc_mod.restore_defaults', icon='LOOP_BACK')
+
+
+def saved_settings_enabled(settings):
+    return settings.saved_available and settings.smoothing_mode == 'SAVED' and settings.restore_quads
+
+
+def set_saved_settings(settings, enabled):
+    if settings.saved_available:
+        settings.smoothing_mode = 'SAVED' if enabled else 'RECONSTRUCT'
+        settings.restore_quads = enabled
+
+
+def companion_status(path):
+    """Use the import validator without creating Blender data or loading textures."""
+    companion = editing.companion(path)
+    try:
+        if not companion.is_file():
+            return False, 'No matching .sfcmeta file.'
+        data = path.read_bytes()
+        model = parse_model(data)
+        brk = path.stem.casefold().endswith('_brk')
+        if brk and len(model['meshes']) != 1:
+            raise ValueError('Invalid break model')
+        if editing.read(path, data, brk, editing_mesh.parts(model, brk)) is not None:
+            return True, companion.name
+    except (OSError, ValueError, IndexError, struct.error, OverflowError):
+        pass
+    return False, f'Cannot use {companion.name}. Check the file pair.'
 
 
 class IMPORT_OT_sfc_mod(bpy.types.Operator, ImportHelper):
@@ -359,39 +502,92 @@ class IMPORT_OT_sfc_mod(bpy.types.Operator, ImportHelper):
     bl_label = 'Import SFC MOD'
     filename_ext = '.mod'
     filter_glob: StringProperty(default='*.mod;*.MOD', options={'HIDDEN'})
-    import_smoothing: BoolProperty(
-        name='Import Smoothing',
-        description='Apply the model’s stored normals to Blender shading; turn off for flat faces',
-        default=True,
-    )
-
+    smoothing_mode: EnumProperty(name='Smoothing', items=IMPORT_MODES, default='AUTO', options={'SKIP_SAVE'})
+    # Explicit calls from older scripts still request MOD normals or flat shading.
+    import_smoothing: BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
     restore_quads: BoolProperty(
         name='Restore Quads', default=False, options={'SKIP_SAVE'},
-        description='Estimate quads from compatible triangles and recurring diagonal patterns within each LOD or break piece',
+        description='Attempt to restore original model quads',
     )
 
+    saved_available: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    use_saved_settings: BoolProperty(
+        name='Use Saved Settings', get=saved_settings_enabled, set=set_saved_settings,
+        description='Restore saved smoothing and quads. Clear to reconstruct smoothing and keep triangles',
+        options={'SKIP_SAVE'},
+    )
+
+    def check(self, context):
+        # Blender calls check on option changes too. Never reapply a preset
+        # over an artist's manual edits while the same file is selected.
+        if getattr(self, '_checked_path', None) == self.filepath:
+            return False
+        prefs = preferences(context)
+        self._checked_path = self.filepath
+        path = Path(self.filepath)
+        if path.suffix.lower() == '.mod':
+            self.saved_available, self._saved_note = companion_status(path)
+        else:
+            self.saved_available, self._saved_note = False, 'Select a MOD to check for saved settings.'
+        if self.saved_available and (not prefs or prefs.use_saved_settings):
+            set_saved_settings(self, True)
+        else:
+            self.smoothing_mode = prefs.import_mode if prefs else 'AUTO'
+            self.restore_quads = prefs.restore_quads if prefs else True
+        return True
+
+    def invoke(self, context, event):
+        self.check(context)
+        return super().invoke(context, event)
+
     def draw(self, context):
-        self.layout.prop(self, 'import_smoothing')
-        self.layout.prop(self, 'restore_quads')
+        box = options_box(self.layout)
+        box.label(text='SFC Import Options')
+        row = box.row()
+        row.enabled = self.saved_available
+        row.prop(self, 'use_saved_settings')
+        note = getattr(self, '_saved_note', 'Select a MOD to check for saved settings.')
+        option_note(box, context, ('Matched ' if self.saved_available else '') + note)
+        if self.saved_available:
+            option_note(box, context, 'Restores smoothing and quad pairs together.')
+        box.separator(factor=.4)
+        box.prop(self, 'smoothing_mode', text='')
+        for _, name, hint in IMPORT_MODES:
+            option_note(box, context, '- ' + name)
+            option_note(box, context, hint + '.')
+        if self.smoothing_mode in {'AUTO', 'RECONSTRUCT'}:
+            box.separator(factor=.4)
+            option_note(box, context, 'Estimated edges may need manual correction.')
+        box = options_box(self.layout)
+        box.prop(self, 'restore_quads')
+        option_note(box, context, '- Attempt to restore original model quads.')
         if self.restore_quads:
-            self.layout.label(text='Estimated topology', icon='INFO')
-            self.layout.label(text='- May join intended triangles')
-            self.layout.label(text='- Edits can change diagonals')
+            if self.saved_available:
+                option_note(box, context, 'Only saved quad pairs will be joined.')
+            else:
+                option_note(box, context, 'Estimates may join intended triangles.')
+                option_note(box, context, 'Edits can change diagonals.')
 
     def execute(self, context):
         try:
-            warnings = import_model(context, self.filepath, import_smoothing=self.import_smoothing,
-                                    restore_quads=self.restore_quads)
+            mode = self.smoothing_mode
+            if (self.properties.is_property_set('import_smoothing')
+                    and not self.properties.is_property_set('smoothing_mode')):
+                mode = 'ORIGINAL' if self.import_smoothing else 'FLAT'
+            status = []
+            warnings = import_model(context, self.filepath, smoothing_mode=mode,
+                                    restore_quads=self.restore_quads, report=status.append)
         except Exception as exc:
             self.report({'ERROR'}, f'MOD import failed: {exc}')
             return {'CANCELLED'}
         if warnings:
-            self.report({'WARNING'}, f'{len(warnings)} import warning(s): {warnings[0]}')
+            self.report({'WARNING'}, f'{status[0]}  {len(warnings)} import warning(s). {warnings[0]}')
+        else:
+            self.report({'INFO'}, status[0])
         return {'FINISHED'}
 
 
-def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_angle=None, direct_normals=False):
-    """Build a MOD from a selected authored mesh and its model collection."""
+def authored_meshes(context, obj, break_mode):
     match = re.fullmatch(r'(.+)_(\d+)', obj.name)
     candidates = [c for c in obj.users_collection if c != context.scene.collection]
     collection = candidates[0] if candidates else context.scene.collection
@@ -418,6 +614,12 @@ def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_a
             if candidate.type == 'MESH' and other and other.group(1).casefold() == prefix:
                 named.append((int(other.group(2)), candidate))
         meshes = [candidate for _, candidate in sorted(named, key=lambda item: item[0])]
+    return collection, meshes, skipped_empty
+
+
+def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_angle=None, direct_normals=False, capture=None):
+    """Build a MOD from a selected authored mesh and its model collection."""
+    collection, meshes, skipped_empty = authored_meshes(context, obj, break_mode)
     points = model_point_objects(collection)
     strings = bytearray(b'\0')
     material_records = []
@@ -465,7 +667,7 @@ def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_a
         return material_lookup[key]
 
     for mesh_obj in meshes:
-        geometry = authored_geometry(context, mesh_obj, material_index, split_angle=split_angle, direct_normals=direct_normals)
+        geometry = authored_geometry(context, mesh_obj, material_index, split_angle=split_angle, direct_normals=direct_normals, capture=capture)
         if break_mode:
             name_match = re.fullmatch(r'.+_brk_(\d+)', mesh_obj.name, re.IGNORECASE)
             piece_id = int(mesh_obj['mod_piece_id']) if 'mod_piece_id' in mesh_obj else int(name_match.group(1)) - 1
@@ -485,8 +687,8 @@ def prepare_new_mesh_export(context, obj, destination, break_mode=False, split_a
     return b'MDLS' + struct.pack('<I', len(body)) + body, list(dict.fromkeys(warnings))
 
 
-def prepare_break_export(context, collection, destination, split_angle=None, direct_normals=False):
-    return prepare_imported_export(context, collection, destination, break_mode=True, split_angle=split_angle, direct_normals=direct_normals)
+def prepare_break_export(context, collection, destination, split_angle=None, direct_normals=False, capture=None):
+    return prepare_imported_export(context, collection, destination, break_mode=True, split_angle=split_angle, direct_normals=direct_normals, capture=capture)
 
 
 def export_triangles(mesh):
@@ -591,8 +793,7 @@ def retained_break_geometry(original, numbered, material_index):
     return original
 
 
-def prepare_imported_export(context, collection, destination, break_mode, split_angle=None, direct_normals=False):
-    """Write current imported geometry, materials, textures and point empties."""
+def imported_meshes(context, collection, break_mode):
     key = 'mod_piece_id' if break_mode else 'mod_lod_index'
     stem = Path(collection.get('mod_source_filename', '')).stem
     pattern = re.compile(re.escape(stem) + r'_(\d+)$', re.IGNORECASE)
@@ -626,9 +827,15 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
         used.add(index)
         numbered.append((index, obj, source_index))
     numbered.sort(key=lambda item: item[0])
-    pieces = [item[1] for item in numbered]
-    if not pieces:
+    if not numbered:
         raise ValueError('No imported model meshes found')
+    return numbered, skipped_empty
+
+
+def prepare_imported_export(context, collection, destination, break_mode, split_angle=None, direct_normals=False, capture=None):
+    """Write current imported geometry, materials, textures and point empties."""
+    numbered, skipped_empty = imported_meshes(context, collection, break_mode)
+    pieces = [item[1] for item in numbered]
     source = zlib.decompress(base64.b64decode(collection['mod_source_zlib_base64'], validate=True))
     model = parse_model(source)
     context.view_layer.update()
@@ -711,11 +918,15 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
         raise ValueError('Mesh uses a material outside its slots')
     if break_mode:
         retained = None
+        # A break model has one shared normal table. Rebuild all pieces
+        # together when a weld has invalidated its original vertex indices.
+        if split_angle is None and any(obj.data.get('mod_welded') or obj.data.get('mod_reconstructed') for _, obj, _ in numbered):
+            direct_normals = True
         if split_angle is None and not direct_normals:
             retained = retained_break_geometry(model['meshes'][0], numbered, material_index)
         if retained is None:
             evaluated = [(number, authored_geometry(context, obj, material_index,
-                                                     split_angle=split_angle, direct_normals=direct_normals))
+                                                     split_angle=split_angle, direct_normals=direct_normals, capture=capture))
                          for number, obj, _ in numbered]
             retained = combine_break_geometry(evaluated)
             if direct_normals:
@@ -725,21 +936,21 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
         geometries = []
         for _, obj, source_index in numbered:
             mesh = obj.data
-            if len(mesh.vertices) > 65536:
-                raise ValueError('Mesh exceeds the MOD vertex index limit')
-            if split_angle != 'BLENDER' and not direct_normals and not mesh.get('mod_imported_normals') and (mesh.has_custom_normals or any(edge.use_edge_sharp for edge in mesh.edges) or any(face.use_smooth for face in mesh.polygons)):
+            use_normals = direct_normals or (split_angle is None and bool(mesh.get('mod_welded') or mesh.get('mod_reconstructed')))
+            if split_angle != 'BLENDER' and not use_normals and not mesh.get('mod_imported_normals') and (mesh.has_custom_normals or any(edge.use_edge_sharp for edge in mesh.edges) or any(face.use_smooth for face in mesh.polygons)):
                 warnings.append(f'Blender smoothing settings on {obj.name} are not encoded')
             expected_rotation = import_rotation()
-            evaluated = (direct_normals or split_angle is not None or source_index is None or source_index >= len(model['meshes']) or obj.parent or obj.constraints or obj.modifiers or mesh.shape_keys or
+            evaluated = (use_normals or split_angle is not None or source_index is None or source_index >= len(model['meshes']) or obj.parent or obj.constraints or obj.modifiers or mesh.shape_keys or
                     obj.rotation_mode != 'XYZ' or tuple(obj.location) != (0.0, 0.0, 0.0) or
                     tuple(obj.rotation_euler) != expected_rotation or tuple(obj.scale) != (1.0, 1.0, 1.0) or
                     tuple(obj.delta_location) != (0.0, 0.0, 0.0) or tuple(obj.delta_rotation_euler) != (0.0, 0.0, 0.0) or
                     tuple(obj.delta_scale) != (1.0, 1.0, 1.0))
             if evaluated:
-                geometry = authored_geometry(context, obj, material_index, split_angle=split_angle, direct_normals=direct_normals)
+                geometry = authored_geometry(context, obj, material_index, split_angle=split_angle, direct_normals=use_normals, capture=capture)
                 geometry['_source_index'] = source_index if source_index is not None and source_index < len(model['meshes']) else None
                 geometries.append(geometry)
                 continue
+            export_review.check_limit(len(mesh.vertices), obj.name)
             original = model['meshes'][source_index]
             original['_source_index'] = source_index
             geometries.append(original)
@@ -782,6 +993,12 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
         if not string_matches(offset, name):
             offset = add_string(name)
         point_data.extend(struct.pack('<3fI', *to_mod_coordinates(position), offset))
+    if capture is not None and not direct_normals and split_angle is None:
+        groups = group_break_polygons(geometries[0]) if break_mode else None
+        for k, (number, obj, _) in enumerate(numbered):
+            polygons = groups[number] if break_mode else geometries[k]['polygons']
+            loops = editing_mesh.replay_loops(obj.data, polygons)
+            capture[obj.name] = editing_mesh.capture(obj.data, loops)
     geometry_data = rewrite_geometry(source, geometries)
     replacements = {b'STRS': bytes(strings), b'PNTS': bytes(point_data), b'MATS': bytes(material_data)}
     body = bytearray(geometry_data[8:44])
@@ -802,66 +1019,37 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
     return b'MDLS' + struct.pack('<I', len(body)) + body, list(dict.fromkeys(warnings))
 
 
-def authored_geometry(context, obj, material_index, split_angle=None, direct_normals=False):
+def authored_geometry(context, obj, material_index, split_angle=None, direct_normals=False, capture=None):
     """Convert one evaluated Blender mesh to an SFC geometry record."""
     evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
     mesh = evaluated.to_mesh()
-    split_mesh = None
+    emitted = []
+    split_indices = []
     try:
+        # Triangulate the original evaluated loops even if BMesh has reordered
+        # a temporary face. Splitting changes only the exported vertex indices.
         if split_angle is not None:
-            bm = bmesh.new()
-            try:
-                bm.from_mesh(mesh)
-                bm.normal_update()
-                if split_angle == 'BLENDER':
-                    sides = {}
-                    normals = mesh.corner_normals
-                    for face in mesh.polygons:
-                        loops = list(face.loop_indices)
-                        for i, loop_index in enumerate(loops):
-                            next_index = loops[(i + 1) % len(loops)]
-                            loop, following = mesh.loops[loop_index], mesh.loops[next_index]
-                            sides.setdefault(loop.edge_index, []).append({loop.vertex_index: normals[loop_index].vector.copy(),
-                                                                        following.vertex_index: normals[next_index].vector.copy()})
-                    bm.edges.ensure_lookup_table()
-                    edges = []
-                    for index, edge in enumerate(mesh.edges):
-                        adjacent = sides.get(index, [])
-                        if len(adjacent) != 2 or not bm.edges[index].is_manifold:
-                            continue
-                        if edge.use_edge_sharp or any((adjacent[0][vertex] - adjacent[1][vertex]).length_squared > 1e-10
-                                                     for vertex in edge.vertices):
-                            edges.append(bm.edges[index])
-                else:
-                    edges = [edge for edge in bm.edges if edge.is_manifold and edge.calc_face_angle(0.0) > split_angle]
-                if edges:
-                    bmesh.ops.split_edges(bm, edges=edges)
-                split_mesh = bpy.data.meshes.new('SFC export temporary mesh')
-                for material in mesh.materials:
-                    split_mesh.materials.append(material)
-                bm.to_mesh(split_mesh)
-            finally:
-                bm.free()
-            mesh = split_mesh
-        if len(mesh.vertices) > 65536:
-            raise ValueError('Mesh exceeds the MOD vertex index limit')
-        vertices = []
-        for vertex in mesh.vertices:
-            p = evaluated.matrix_world @ vertex.co
-            vertices.append(to_mod_coordinates(p))
+            with export_review.split_geometry(mesh, split_angle, split_indices) as bm:
+                export_review.check_limit(len(bm.verts), obj.name)
+                vertices = [to_mod_coordinates(evaluated.matrix_world @ v.co) for v in bm.verts]
+        else:
+            export_review.check_limit(len(mesh.vertices), obj.name)
+            vertices = [to_mod_coordinates(evaluated.matrix_world @ v.co) for v in mesh.vertices]
         material_indices = [material_index(mat) for mat in (list(mesh.materials) or [None])]
         polygons = []
         normal_matrix = evaluated.matrix_world.to_3x3().inverted_safe().transposed() if direct_normals else None
         corner_normals = mesh.corner_normals if direct_normals else None
         supplied_normals = []
-        mirrored = direct_normals and evaluated.matrix_world.to_3x3().determinant() < 0.0
+        mirrored = evaluated.matrix_world.to_3x3().determinant() < 0.0
         uv = mesh.uv_layers.active
         for loops, slot in export_triangles(mesh):
             corners = []
             face_normals = []
             ordered_loops = (loops[0], loops[1], loops[2]) if mirrored else (loops[1], loops[0], loops[2])
+            if capture is not None:
+                emitted.append(ordered_loops)
             for loop_id in ordered_loops:
-                index = mesh.loops[loop_id].vertex_index
+                index = split_indices[loop_id] if split_indices else mesh.loops[loop_id].vertex_index
                 coords = tuple(uv.data[loop_id].uv) if uv else (0., 0.)
                 raw = struct.pack('<I3f2fI', index, 0., 0., 0., *coords, 0)
                 corners.append({'index': index, 'uv': coords, 'raw': raw})
@@ -883,11 +1071,14 @@ def authored_geometry(context, obj, material_index, split_angle=None, direct_nor
                     struct.pack_into('<3f', raw, 4, *normal)
                     corner['raw'] = bytes(raw)
             geometry['_normals_supplied'] = True
+        if capture is not None:
+            normal_matrix = evaluated.matrix_world.to_3x3().inverted_safe().transposed()
+            def transform(normal):
+                return to_mod_coordinates((normal_matrix @ normal).normalized())
+            capture[obj.name] = editing_mesh.capture(mesh, emitted, transform)
         return geometry
     finally:
         evaluated.to_mesh_clear()
-        if split_mesh is not None:
-            bpy.data.meshes.remove(split_mesh)
 
 
 def open_export_temp(directory):
@@ -986,12 +1177,15 @@ def destination_snapshot(path):
 
 
 def write_export_outputs(outputs, snapshots):
-    """Stage selected outputs and replace only destinations that were confirmed."""
-    staged = {}
+    """Stage a batch, then undo published files on a later failure if still safe."""
+    staged, backups, written = {}, {}, {}
+    def verify(path):
+        if destination_snapshot(path) != snapshots[str(path)]:
+            raise ValueError(f'Output changed since confirmation: {path}')
+
     try:
         for path in outputs:
-            if destination_snapshot(path) != snapshots[str(path)]:
-                raise ValueError(f'Output changed since confirmation: {path}')
+            verify(path)
         for path, data in outputs.items():
             temp_path, stream = open_export_temp(path.parent)
             staged[path] = temp_path
@@ -999,23 +1193,94 @@ def write_export_outputs(outputs, snapshots):
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if snapshots[str(path)] is not None:
+                backup, stream = open_export_temp(path.parent)
+                backups[path] = backup
+                with stream, path.open('rb') as previous:
+                    shutil.copyfileobj(previous, stream)
+                shutil.copystat(path, backup)
         for path, temp_path in staged.items():
-            if destination_snapshot(path) != snapshots[str(path)]:
-                raise ValueError(f'Output changed since confirmation: {path}')
-            if snapshots[str(path)] is None:
-                if os.name == 'nt':
-                    os.rename(temp_path, path)
-                else:
-                    os.link(temp_path, path)
-                    temp_path.unlink()
-            else:
+            current = destination_snapshot(temp_path)
+            verify(path)
+            if snapshots[str(path)] is not None:
                 os.replace(temp_path, path)
+            elif os.name == 'nt':
+                os.rename(temp_path, path)
+            else:
+                os.link(temp_path, path)
+            written[path] = current
+    except Exception as exc:
+        failed = []
+        for path, current in reversed(written.items()):
+            try:
+                if destination_snapshot(path) != current:
+                    raise OSError('destination changed again')
+                if path in backups:
+                    os.replace(backups[path], path)
+                else:
+                    path.unlink()
+            except OSError as error:
+                backup = backups.pop(path, None)
+                detail = f' (prior file saved at {backup})' if backup else ''
+                failed.append(f'{path}: {error}{detail}')
+        if failed:
+            raise ValueError(f'{exc}. Partial export. Check ' + ', '.join(failed)) from exc
+        raise
     finally:
-        for temp_path in staged.values():
+        for temp_path in (*staged.values(), *backups.values()):
             temp_path.unlink(missing_ok=True)
 
 
-def prepare_selected_outputs(context, active, paths, include_empty_break_warnings=False, split_angle=None, direct_normals=False):
+def export_destinations(kind, path, save_metadata=True):
+    return (path,) if kind == 'pack' or not save_metadata else (path, editing.companion(path))
+
+
+def selected_meshes(context, collection, obj, is_break):
+    if collection.get('mod_source_zlib_base64'):
+        return [(i, ob) for i, ob, _ in imported_meshes(context, collection, is_break)[0]]
+    meshes = authored_meshes(context, obj, is_break)[1]
+    if is_break:
+        return [(int(item.get('mod_piece_id', int(item.name.rsplit('_', 1)[1])-1)), item)
+                for item in meshes]
+    return list(enumerate(meshes))
+
+
+def preservation_issue(collection, numbered, is_break):
+    if not collection.get('mod_source_zlib_base64'):
+        return 'Model was not imported'
+    if [i for i, _ in numbered] != list(collection.get('mod_source_numbers', ())):
+        return 'No matching source layout'
+    for number, obj in numbered:
+        if obj.data.get('mod_import_id') != collection.get('mod_import_id'):
+            return 'Mesh belongs to a different import'
+        reason = export_review.preserve_issue(obj, number)
+        if reason:
+            return f'{obj.name}: {reason}'
+    return None
+
+
+def geometry_preview(context, active, mode, smoothing):
+    choices = find_export_models(context, active)
+    paths = output_paths('preview.mod', mode, 'standard' in choices, 'break' in choices)
+    rows = []
+    reason = None
+    for kind in paths:
+        collection, obj = choices[kind]
+        brk = kind == 'break'
+        numbered = selected_meshes(context, collection, obj, brk)
+        if smoothing == 'KEEP':
+            reason = reason or preservation_issue(collection, numbered, brk)
+        counts = [export_review.counts(context, item, smoothing == 'SPLIT') for _, item in numbered]
+        if brk:
+            counts = [tuple(map(sum, zip(*counts)))]
+        for i, (before, after, triangles) in enumerate(counts):
+            if smoothing == 'KEEP' and not reason:
+                after = collection['mod_source_counts'][i]
+            rows.append(('Break' if brk else f'LOD {i + 1}', before, after, triangles))
+    return rows, reason
+
+
+def prepare_selected_outputs(context, active, paths, include_empty_break_warnings=False, split_angle=None, direct_normals=False, preserve=False, records=None):
     choices = find_export_models(context, active)
     outputs, warnings = {}, []
     if include_empty_break_warnings and 'break' not in choices:
@@ -1024,11 +1289,21 @@ def prepare_selected_outputs(context, active, paths, include_empty_break_warning
         if kind not in choices:
             raise ValueError(f'The selected model no longer contains a {kind} model')
         collection, obj = choices[kind]
+        capture = {} if records is not None else None
+        if preserve:
+            numbered = selected_meshes(context, collection, obj, kind == 'break')
+            reason = preservation_issue(collection, numbered, kind == 'break')
+            if reason:
+                raise ValueError(f'Preserve Original unavailable. {reason}. Choose Blender Normals.')
         if collection.get('mod_source_zlib_base64'):
-            data, notes = (prepare_break_export(context, collection, path, split_angle=split_angle, direct_normals=direct_normals) if kind == 'break'
-                           else prepare_standard_export(collection, path, split_angle=split_angle, direct_normals=direct_normals))
+            data, notes = (prepare_break_export(context, collection, path, split_angle=split_angle, direct_normals=direct_normals, capture=capture) if kind == 'break'
+                           else prepare_standard_export(collection, path, split_angle=split_angle, direct_normals=direct_normals, capture=capture))
         else:
-            data, notes = prepare_new_mesh_export(context, obj, path, break_mode=(kind == 'break'), split_angle=split_angle, direct_normals=direct_normals)
+            data, notes = prepare_new_mesh_export(context, obj, path, break_mode=(kind == 'break'), split_angle=split_angle, direct_normals=direct_normals, capture=capture)
+        if records is not None:
+            brk = kind == 'break'
+            ordered = selected_meshes(context, collection, obj, brk)
+            records[path] = {i if brk else k: capture[item.name] for k, (i, item) in enumerate(ordered)}
         outputs[path] = data
         warnings.extend(notes)
     return outputs, list(dict.fromkeys(warnings))
@@ -1055,10 +1330,13 @@ def initial_lod_settings(context, active):
     choices = find_export_models(context, active)
     if 'standard' not in choices:
         return 0, (0., 100., 200., 300., 400.)
-    preview_path = Path(bpy.path.abspath('//')) / '__sfc_lod_preview__.mod'
-    outputs, _ = prepare_selected_outputs(context, active, {'standard': preview_path})
-    standard = outputs[preview_path]
-    return struct.unpack_from('<I', standard, 16)[0], struct.unpack_from('<5f', standard, 24)
+    collection, obj = choices['standard']
+    count = len(selected_meshes(context, collection, obj, False))
+    if not collection.get('mod_source_zlib_base64'):
+        return count, (0., 100., 200., 300., 400.)
+    original = zlib.decompress(base64.b64decode(collection['mod_source_zlib_base64'], validate=True))
+    standard = update_lod_distances(original, struct.unpack_from('<I', original, 16)[0], count)
+    return count, struct.unpack_from('<5f', standard, 24)
 
 
 def request_export(operator, context, paths, pack_root=None):
@@ -1066,10 +1344,14 @@ def request_export(operator, context, paths, pack_root=None):
     if not active:
         raise ValueError('Select a ship to export')
     if pack_root is not None:
+        if not WITH_PACK:
+            raise ValueError("Material packs require the Full edition")
         folder = material_pack.pack_folder(pack_root, context.scene.sfc_pack.pack_id)
         paths['pack'] = material_pack.safe(folder / 'mod.json')
-    state = {'active': active.name, 'paths': {k: str(v) for k, v in paths.items()},
-             'snapshots': {str(p): destination_snapshot(p) for p in paths.values()}}
+    save_metadata = getattr(operator, 'save_metadata', True)
+    state = {'active': active.name, 'save_metadata': save_metadata, 'paths': {k: str(v) for k, v in paths.items()},
+             'snapshots': {str(p): destination_snapshot(p) for kind, path in paths.items()
+                           for p in export_destinations(kind, path, save_metadata)}}
     if hasattr(operator, 'output_mode'):
         state.update(include_empty_break_warnings=operator.output_mode != 'STANDARD',
                      smoothing_mode=operator.smoothing_mode,
@@ -1086,8 +1368,12 @@ def request_export(operator, context, paths, pack_root=None):
 def finish_export(operator, context, state):
     active = bpy.data.objects.get(state['active'])
     snapshots = state['snapshots']
-    paths = {kind: Path(name) for kind, name in state['paths'].items()
-             if snapshots[name] is None or getattr(operator, 'overwrite_' + kind)}
+    paths = {}
+    for kind, name in state['paths'].items():
+        destinations = export_destinations(kind, Path(name), state.get('save_metadata', True))
+        existing = [snapshots.setdefault(str(p), None) is not None for p in destinations]
+        if not any(existing) or getattr(operator, 'overwrite_' + kind):
+            paths[kind] = Path(name)
     manifest = paths.pop('pack', None)
     standalone = set(state['paths']) == {'pack'}
     if not paths and not (manifest and standalone):
@@ -1095,14 +1381,21 @@ def finish_export(operator, context, state):
         return {'CANCELLED'}
     outputs, warnings = {}, []
     if paths:
-        smoothing = state.get('smoothing_mode', 'KEEP')
+        smoothing = state.get('smoothing_mode', 'DIRECT')
+        records = {} if state.get('save_metadata', True) else None
         outputs, warnings = prepare_selected_outputs(
             context, active, paths, state.get('include_empty_break_warnings', False),
-            split_angle='BLENDER' if smoothing == 'SPLIT' else None, direct_normals=smoothing == 'DIRECT')
+            split_angle='BLENDER' if smoothing == 'SPLIT' else None, direct_normals=smoothing == 'DIRECT', preserve=smoothing == 'KEEP', records=records)
         if state.get('has_distances') and 'standard' in paths:
             path = paths['standard']
             outputs[path] = update_lod_distances(outputs[path], distances=state['distances'])
+        if records is not None:
+            for kind, path in paths.items():
+                outputs[editing.companion(path)] = editing_mesh.checked_bytes(
+                    outputs[path], kind == 'break', records[path])
     if manifest:
+        if not WITH_PACK:
+            raise ValueError('Material packs require the Full edition')
         kinds = ('standard', 'break') if standalone else tuple(paths)
         assets = pack_ui.prepare(context, active, kinds, manifest.parent)
         for path in assets:
@@ -1129,8 +1422,10 @@ class EXPORT_OT_sfc_mod_confirm(bpy.types.Operator):
         state = json.loads(self.payload)
         self.layout.label(text='Select existing files to overwrite:')
         for kind, name in state['paths'].items():
-            if state['snapshots'][name] is not None:
-                label = str(Path(name).relative_to(Path(name).parent.parent)) if kind == 'pack' else Path(name).name
+            targets = export_destinations(kind, Path(name), state.get('save_metadata', True))
+            if any(state['snapshots'][str(p)] is not None for p in targets):
+                label = (str(Path(name).relative_to(Path(name).parent.parent)) if kind == 'pack'
+                         else ' + '.join(p.name for p in targets))
                 self.layout.prop(self, 'overwrite_' + kind, text='Overwrite ' + label)
 
     def execute(self, context):
@@ -1142,22 +1437,46 @@ class EXPORT_OT_sfc_mod_confirm(bpy.types.Operator):
             return {'CANCELLED'}
 
 
+def options_box(layout):
+    column = layout.box().column(align=True)
+    column.scale_y = .9
+    return column
+
+
+def option_note(layout, context, text):
+    """Wrap descriptions against the file browser's actual options region."""
+    import textwrap
+    area = getattr(context, 'area', None)
+    region = next((r for r in area.regions if r.type == 'TOOL_PROPS'), None) if area else None
+    scale = context.preferences.system.ui_scale if region else 1
+    width = max(14, int((region.width / scale - 36) / 6.4)) if region else 48
+    for line in textwrap.wrap(text, width=width, subsequent_indent='  '):
+        layout.label(text=line)
+
+
 class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
     bl_idname = 'export_scene.sfc_mod'
     bl_label = 'Export SFC MOD'
     filename_ext = '.mod'
     filter_glob: StringProperty(default='*.mod', options={'HIDDEN'})
     check_existing: BoolProperty(default=False, options={'HIDDEN'})
-    include_pack: BoolProperty(name='Include modernization pack', default=False, options={'SKIP_SAVE'})
+    if WITH_PACK:
+        include_pack: BoolProperty(name='Include modernization pack', default=False, options={'SKIP_SAVE'})
     output_mode: EnumProperty(name='Output', items=[('AUTO', 'Auto', ''), ('STANDARD', 'Standard Model Only', ''), ('BREAK', 'Break Model Only', '')], default='AUTO')
-    smoothing_mode: EnumProperty(name='Smoothing', items=[('KEEP', 'Keep Current Export', 'Keep existing export behavior'),
-                                                         ('DIRECT', 'Direct Corner Normals', 'Export Blender corner normals without splitting vertices'),
-                                                         ('SPLIT', 'Split Smoothing Boundaries', 'Split vertices at Blender shading boundaries')], default='KEEP')
+    smoothing_mode: EnumProperty(name='Export Smoothing', items=EXPORT_MODES, default='DIRECT', options={'SKIP_SAVE'})
+    save_metadata: BoolProperty(name='Save .sfcmeta', default=True, options={'SKIP_SAVE'},
+                                description='Save editing data beside each exported model')
     distances: FloatVectorProperty(name='LOD distances', size=5, default=(0., 100., 200., 300., 400.))
     lod_count: IntProperty(default=1, options={'HIDDEN'})
 
     def invoke(self, context, event):
+        prefs = preferences(context)
+        if not self.properties.is_property_set('smoothing_mode'):
+            self.smoothing_mode = prefs.export_mode if prefs else 'DIRECT'
+        if not self.properties.is_property_set('save_metadata'):
+            self.save_metadata = prefs.save_metadata if prefs else True
         try:
+            export_review._preview.clear()
             self.lod_count, self.distances = initial_lod_settings(context, context.active_object)
         except Exception:
             # Keep the file browser available; execute reports any export error.
@@ -1165,24 +1484,52 @@ class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
         return super().invoke(context, event)
 
     def draw(self, context):
-        self.layout.label(text='Choose what to export:')
-        self.layout.prop(self, 'output_mode')
-        self.layout.label(text='- Auto: both, if available')
-        self.layout.label(text='- Standard: ship and LODs')
-        self.layout.label(text='- Break: debris pieces')
-        self.layout.label(text='Smoothing')
-        self.layout.prop(self, 'smoothing_mode', text='')
-        self.layout.label(text='- Current: keep existing export')
-        self.layout.label(text='- Direct: use Blender normals')
-        self.layout.label(text='- Split: detach shading edges')
-        self.layout.prop(self, 'include_pack')
-        if self.include_pack:
-            pack_ui.draw_settings(self.layout.box(), context)
-        if self.output_mode != 'BREAK':
-            if self.lod_count > 1:
-                self.layout.label(text='LOD switching distances:')
-                for index in range(1, min(self.lod_count, 5)):
-                    self.layout.prop(self, 'distances', index=index, text=f'LOD {index + 1} distance')
+        box = options_box(self.layout)
+        box.label(text='Model Type')
+        box.prop(self, 'output_mode', text='')
+        option_note(box, context, '- Auto: Both when available')
+        option_note(box, context, '- Standard: Ship and LODs')
+        option_note(box, context, '- Break: Debris pieces')
+        box = options_box(self.layout)
+        box.prop(self, 'save_metadata')
+        if not self.save_metadata:
+            option_note(box, context, 'Existing editing files will stay untouched.')
+        box.label(text='Export Smoothing')
+        box.prop(self, 'smoothing_mode', text='')
+        option_note(box, context, '- Blender Normals: As displayed')
+        option_note(box, context, '- Split Surfaces: Detach edges')
+        option_note(box, context, '- Preserve Original: MOD shading')
+        box = options_box(self.layout)
+        box.label(text='Geometry  |  65,536 vertices max')
+        try:
+            rows, reason = export_review.preview(context, self.output_mode, self.smoothing_mode, geometry_preview)
+        except (ValueError, RuntimeError, AttributeError) as error:
+            box.label(text=str(error), icon='ERROR')
+        else:
+            if reason:
+                box.label(text='Preserve Original unavailable', icon='ERROR')
+                option_note(box, context, reason)
+                option_note(box, context, 'Choose Blender Normals or Split Surfaces')
+            else:
+                for label, before, after, triangles in rows:
+                    box.label(text=f'{label}    {triangles:,} triangles')
+                    option_note(box, context, f'Vertices: {before:,} in / {after:,} out')
+                    remaining = export_review.LIMIT - after
+                    if after >= export_review.NEAR_LIMIT:
+                        box.label(text=f'{remaining:,} free' if remaining >= 0 else f'{-remaining:,} over limit',
+                                  icon='ERROR')
+                        if remaining < 0:
+                            box.label(text='Reduce geometry or avoid splitting')
+        if self.output_mode != 'BREAK' and self.lod_count > 1:
+            box = options_box(self.layout)
+            box.label(text='LOD Switching Distances')
+            for index in range(1, min(self.lod_count, 5)):
+                box.prop(self, 'distances', index=index, text=f'LOD {index + 1} distance')
+        if WITH_PACK:
+            box = options_box(self.layout)
+            box.prop(self, 'include_pack', text='Modernization Material Pack')
+            if self.include_pack:
+                pack_ui.draw_settings(box, context)
 
     def execute(self, context):
         try:
@@ -1192,7 +1539,7 @@ class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
                 report_export_warnings(self, [f'Skipped empty break piece: {name}' for name in choices['_skipped_break']])
                 return {'CANCELLED'}
             paths = output_paths(self.filepath, self.output_mode, 'standard' in choices, 'break' in choices)
-            return request_export(self, context, paths, Path(self.filepath).parent if self.include_pack else None)
+            return request_export(self, context, paths, Path(self.filepath).parent if WITH_PACK and self.include_pack else None)
         except Exception as exc:
             message = (f'Cannot write to {Path(self.filepath).parent}; choose a folder where you can save files'
                        if isinstance(exc, PermissionError) else str(exc))
@@ -1202,16 +1549,24 @@ class EXPORT_OT_sfc_mod(bpy.types.Operator, ExportHelper):
 
 def menu_import(self, context):
     self.layout.operator(IMPORT_OT_sfc_mod.bl_idname, text='Starfleet Command 1/2/OP/3 (.mod)')
-    self.layout.operator(pack_ui.IMPORT_OT_sfc_material_pack.bl_idname, text='SFC Modernization Material Pack')
+    if WITH_PACK:
+        self.layout.operator(pack_ui.IMPORT_OT_sfc_material_pack.bl_idname, text='SFC Modernization Material Pack')
 
 
 def menu_export(self, context):
     self.layout.operator(EXPORT_OT_sfc_mod.bl_idname, text='Starfleet Command 1/2/OP/3 (.mod)')
-    self.layout.operator(pack_ui.EXPORT_OT_sfc_material_pack.bl_idname, text='SFC Modernization Material Pack')
+    if WITH_PACK:
+        self.layout.operator(pack_ui.EXPORT_OT_sfc_material_pack.bl_idname, text='SFC Modernization Material Pack')
 
 
 def register():
-    pack_ui.register()
+    bpy.app.handlers.depsgraph_update_post.append(export_review.invalidate)
+    bpy.utils.register_class(SFC_MOD_OT_restore_defaults)
+    bpy.utils.register_class(SFC_MOD_Preferences)
+    if WITH_PACK:
+        pack_ui.register()
+    bpy.utils.register_class(weld.OBJECT_OT_sfc_weld)
+    bpy.types.VIEW3D_MT_object.append(weld.menu)
     bpy.utils.register_class(IMPORT_OT_sfc_mod)
     bpy.utils.register_class(EXPORT_OT_sfc_mod_confirm)
     bpy.utils.register_class(EXPORT_OT_sfc_mod)
@@ -1220,7 +1575,13 @@ def register():
 
 
 def unregister():
-    pack_ui.unregister()
+    bpy.app.handlers.depsgraph_update_post.remove(export_review.invalidate)
+    bpy.types.VIEW3D_MT_object.remove(weld.menu)
+    bpy.utils.unregister_class(weld.OBJECT_OT_sfc_weld)
+    if WITH_PACK:
+        pack_ui.unregister()
+    bpy.utils.unregister_class(SFC_MOD_Preferences)
+    bpy.utils.unregister_class(SFC_MOD_OT_restore_defaults)
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
     bpy.utils.unregister_class(EXPORT_OT_sfc_mod)

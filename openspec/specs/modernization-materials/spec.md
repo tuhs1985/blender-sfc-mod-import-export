@@ -7,7 +7,7 @@ Allow artists to enhance installed ships and deliver new ships with compatible o
 ## Requirements
 
 ### Requirement: Independent and combined export
-The add-on SHALL support standalone pack export and opt-in combined MOD and pack export without changing ordinary classic export behavior.
+The Full edition SHALL support standalone pack export and opt-in combined MOD and pack export without changing ordinary classic export behavior.
 
 #### Scenario: Existing ship
 - **WHEN** an artist exports a pack for an existing ship

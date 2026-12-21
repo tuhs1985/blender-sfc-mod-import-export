@@ -154,6 +154,11 @@ def group_break_polygons(mesh):
 def combine_break_geometry(pieces):
     """Pack distinct piece meshes into one geometry using MOD corner IDs."""
     vertices, polygons, seen = [], [], set()
+    pieces = list(pieces)
+    total = sum(len(mesh['vertices']) for _, mesh in pieces)
+    if total > 65536:
+        raise ValueError(f'Combined break model: {total:,} vertices exceed the 65,536 vertex index limit. '
+                         'Reduce geometry or try Blender Normals.')
     for piece_id, mesh in pieces:
         if not 0 <= piece_id <= 65535 or piece_id in seen:
             raise ValueError('Break piece IDs must be unique 16-bit numbers')
@@ -162,8 +167,6 @@ def combine_break_geometry(pieces):
             raise ValueError('Cannot combine unknown nested geometry chunks')
         offset = len(vertices)
         vertices.extend(mesh['vertices'])
-        if len(vertices) > 65536:
-            raise ValueError('Break model exceeds 16-bit vertex index limit')
         for polygon in mesh['polygons']:
             corners = []
             for corner in polygon['corners']:

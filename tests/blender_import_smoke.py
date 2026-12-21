@@ -134,7 +134,7 @@ with tempfile.TemporaryDirectory() as option_folder:
         assert sum((a-b)**2 for a,b in zip(*normals)) > 0.5
     state = {'active': angle_obj.name,
              'paths': {'standard': str(option_path), 'break': str(Path(option_folder) / 'option_brk.mod')},
-             'snapshots': {str(p): addon.destination_snapshot(p) for p in (option_path, Path(option_folder) / 'option_brk.mod')},
+             'snapshots': {str(p): addon.destination_snapshot(p) for p in Path(option_folder).glob('option*')},
              'smoothing_mode': 'DIRECT', 'has_distances': True,
              'distances': [0., 125., 260., 500., 900.]}
     assert bpy.ops.export_scene.sfc_mod_confirm(payload=json.dumps(state)) == {'FINISHED'}
@@ -184,25 +184,29 @@ mode_props = bpy.ops.export_scene.sfc_mod.get_rna_type().properties['output_mode
 assert mode_props.default == 'AUTO'
 assert [item.identifier for item in mode_props.enum_items] == ['AUTO', 'STANDARD', 'BREAK']
 smoothing_props = bpy.ops.export_scene.sfc_mod.get_rna_type().properties['smoothing_mode']
-assert smoothing_props.default == 'KEEP'
-assert [item.identifier for item in smoothing_props.enum_items] == ['KEEP', 'DIRECT', 'SPLIT']
+assert smoothing_props.default == 'DIRECT'
+assert [item.identifier for item in smoothing_props.enum_items] == ['DIRECT', 'SPLIT', 'KEEP']
 class ExportLayoutRecorder:
     def __init__(self):
         self.labels = []
         self.properties = []
-    def label(self, *, text):
+    def column(self, **kwargs):
+        return self
+    def box(self):
+        return self
+    def label(self, *, text, **kwargs):
         self.labels.append(text)
     def prop(self, owner, name, **kwargs):
         self.properties.append(name)
 layout = ExportLayoutRecorder()
-addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': layout, 'output_mode': 'AUTO', 'lod_count': 3, 'include_pack': False})(), None)
-assert layout.properties == ['output_mode', 'smoothing_mode', 'include_pack', 'distances', 'distances']
+addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': layout, 'output_mode': 'AUTO', 'lod_count': 3, 'include_pack': False, 'save_metadata': True, 'smoothing_mode': 'SPLIT'})(), None)
+assert layout.properties == ['output_mode', 'save_metadata', 'smoothing_mode', 'distances', 'distances', 'include_pack']
 assert any('Auto' in text for text in layout.labels)
 assert any('Standard' in text for text in layout.labels)
 assert any('Break' in text for text in layout.labels)
 assert all(text.startswith('- ') for text in layout.labels if any(word in text for word in ('Auto:', 'Standard:', 'Break:', 'Current:', 'Direct:', 'Split:')))
 break_layout = ExportLayoutRecorder()
-addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': break_layout, 'output_mode': 'BREAK', 'lod_count': 3, 'include_pack': False})(), None)
+addon.EXPORT_OT_sfc_mod.draw(type('FakeExport', (), {'layout': break_layout, 'output_mode': 'BREAK', 'lod_count': 3, 'include_pack': False, 'save_metadata': True, 'smoothing_mode': 'SPLIT'})(), None)
 assert 'distances' not in break_layout.properties
 confirm_properties = bpy.ops.export_scene.sfc_mod_confirm.get_rna_type().properties
 assert confirm_properties['overwrite_pack'].default is True
@@ -482,7 +486,7 @@ with tempfile.TemporaryDirectory() as folder:
     exported_mesh.select_set(True)
     bpy.context.view_layer.objects.active = exported_mesh
     automatic_path = Path(folder) / 'automatic_lod_values.mod'
-    assert bpy.ops.export_scene.sfc_mod(filepath=str(automatic_path), output_mode='STANDARD') == {'FINISHED'}
+    assert bpy.ops.export_scene.sfc_mod(filepath=str(automatic_path), output_mode='STANDARD', smoothing_mode='KEEP') == {'FINISHED'}
     assert automatic_path.read_bytes() == original
     new_lod = exported_mesh.copy()
     new_lod.data = exported_mesh.data.copy()
@@ -588,7 +592,7 @@ with tempfile.TemporaryDirectory() as folder:
     bpy.context.view_layer.objects.active = exported_mesh
     exported_mesh.select_set(True)
     target = Path(folder) / 'export.mod'
-    assert bpy.ops.export_scene.sfc_mod(filepath=str(target)) == {'FINISHED'}
+    assert bpy.ops.export_scene.sfc_mod(filepath=str(target), smoothing_mode='KEEP') == {'FINISHED'}
     assert target.read_bytes() == original
     shader = exported_mesh.data.materials[0].node_tree.nodes.get('Principled BSDF')
     old_roughness = shader.inputs['Roughness'].default_value
