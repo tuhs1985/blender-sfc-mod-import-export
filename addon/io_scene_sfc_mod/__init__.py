@@ -1,7 +1,7 @@
 bl_info = {
     'name': 'Starfleet Command 1/2/OP/3 MOD Import/Export',
     'author': 'SFC MOD project',
-    'version': (0, 5, 1),
+    'version': (0, 6, 3),
     'blender': (4, 3, 0),
     'location': 'File > Import',
     'description': 'Import and conservatively export Starfleet Command MOD models (experimental)',
@@ -22,7 +22,7 @@ import bmesh
 from mathutils import Matrix, Vector
 from bpy.props import BoolProperty, EnumProperty, StringProperty, FloatVectorProperty, IntProperty
 from bpy_extras.io_utils import ImportHelper, ExportHelper
-from . import pack_ui, material_pack
+from . import pack_ui, material_pack, quads
 from .mod_format import inspect, parse_model, group_break_polygons, combine_break_geometry, rewrite_geometry, rewrite_records, texture_stem_collisions, write_chunk, write_geometry, recalculate_normals, update_lod_distances
 
 
@@ -149,16 +149,16 @@ def model_collection_for_object(context, obj):
     return context.scene.collection
 
 
-def apply_imported_normals(mesh, polygons, materials):
+def apply_imported_normals(mesh, faces, materials):
     """Restore MOD corner-normal directions for Blender shading without welding."""
     normals = [(0., 0., 0.)] * len(mesh.loops)
     edge_sides = {}
-    for face, polygon in zip(mesh.polygons, polygons):
-        flags = materials[polygon['material']]['flags']
+    for face, (_, corners) in zip(mesh.polygons, faces):
+        flags = materials[face.material_index]['flags']
         face.use_smooth = not (flags & 0x04 and not flags & 0x02)
         loops = list(face.loop_indices)
-        for loop_index, corner_index in zip(loops, (1, 0, 2)):
-            normal = struct.unpack_from('<3f', polygon['corners'][corner_index]['raw'], 4)
+        for loop_index, corner in zip(loops, corners):
+            normal = struct.unpack_from('<3f', corner['raw'], 4)
             normals[loop_index] = normal if all(math.isfinite(value) for value in normal) else (0., 0., 0.)
         if face.use_smooth:
             for index, loop_index in enumerate(loops):
@@ -181,7 +181,7 @@ def apply_imported_normals(mesh, polygons, materials):
     mesh.update()
 
 
-def import_model(context, filepath, import_smoothing=True):
+def import_model(context, filepath, import_smoothing=True, restore_quads=False):
     path = Path(filepath)
     is_break = path.stem.casefold().endswith('_brk')
     source_bytes = path.read_bytes()
@@ -272,19 +272,39 @@ def import_model(context, filepath, import_smoothing=True):
             used = sorted({c['index'] for p in source['polygons'] for c in p['corners']}) if is_break else list(range(len(source['vertices'])))
             remap = {old: new for new, old in enumerate(used)}
             origin = Vector(pivot['position']) if pivot else Vector((0, 0, 0))
-            faces = [[remap[p['corners'][i]['index']] for i in (1, 0, 2)] for p in source['polygons']]
+            pairs = quads.find_pairs(source['vertices'], source['polygons']) if restore_quads else []
+            if pairs or any(len(p['corners']) == 4 for p in source['polygons']):
+                mesh['mod_quad_pairs'] = json.dumps(pairs)
+            layout = list(quads.layout(source['polygons'], pairs))
+            # Blender's custom-normal builder can crash on a self-edge. Give
+            # repeated corners separate local indices without moving the face.
+            faces = []
+            repeats = []
+            for _, corners in layout:
+                face = []
+                for corner in corners:
+                    index = remap[corner['index']]
+                    if index in face:
+                        repeats.append(corner['index'])
+                        index = len(used)
+                        used.append(corner['index'])
+                    face.append(index)
+                faces.append(face)
+            if repeats:
+                mesh['mod_repeated_vertices'] = repeats
+                mesh['mod_quad_pairs'] = json.dumps(pairs)
             vertices = [Vector(source['vertices'][i]) - origin for i in used]
             mesh.from_pydata(vertices, [], faces)
             mesh.update()
             uv = mesh.uv_layers.new(name='MOD UV')
             for mat in materials:
                 mesh.materials.append(mat)
-            for face, poly in zip(mesh.polygons, source['polygons']):
-                face.material_index = poly['material']
-                for loop, i in zip(face.loop_indices, (1, 0, 2)):
-                    uv.data[loop].uv = poly['corners'][i]['uv']
+            for face, (ids, corners) in zip(mesh.polygons, layout):
+                face.material_index = source['polygons'][ids[0]]['material']
+                for loop, corner in zip(face.loop_indices, corners):
+                    uv.data[loop].uv = corner['uv']
             if import_smoothing:
-                apply_imported_normals(mesh, source['polygons'], model['materials'])
+                apply_imported_normals(mesh, layout, model['materials'])
             else:
                 for face in mesh.polygons:
                     face.use_smooth = False
@@ -345,12 +365,23 @@ class IMPORT_OT_sfc_mod(bpy.types.Operator, ImportHelper):
         default=True,
     )
 
+    restore_quads: BoolProperty(
+        name='Restore Quads', default=False, options={'SKIP_SAVE'},
+        description='Estimate quads from compatible triangles and recurring diagonal patterns within each LOD or break piece',
+    )
+
     def draw(self, context):
         self.layout.prop(self, 'import_smoothing')
+        self.layout.prop(self, 'restore_quads')
+        if self.restore_quads:
+            self.layout.label(text='Estimated topology', icon='INFO')
+            self.layout.label(text='- May join intended triangles')
+            self.layout.label(text='- Edits can change diagonals')
 
     def execute(self, context):
         try:
-            warnings = import_model(context, self.filepath, import_smoothing=self.import_smoothing)
+            warnings = import_model(context, self.filepath, import_smoothing=self.import_smoothing,
+                                    restore_quads=self.restore_quads)
         except Exception as exc:
             self.report({'ERROR'}, f'MOD import failed: {exc}')
             return {'CANCELLED'}
@@ -458,6 +489,63 @@ def prepare_break_export(context, collection, destination, split_angle=None, dir
     return prepare_imported_export(context, collection, destination, break_mode=True, split_angle=split_angle, direct_normals=direct_normals)
 
 
+def export_triangles(mesh):
+    """Use the Max fan diagonal on quads, retaining Blender's n-gon tessellation."""
+    tessellation = {}
+    if any(face.loop_total > 4 for face in mesh.polygons):
+        mesh.calc_loop_triangles()
+        for tri in mesh.loop_triangles:
+            if mesh.polygons[tri.polygon_index].loop_total > 4:
+                tessellation.setdefault(tri.polygon_index, []).append(tuple(tri.loops))
+    for face in mesh.polygons:
+        if face.loop_total > 4:
+            for loops in tessellation.get(face.index, ()):
+                yield loops, face.material_index
+        elif face.loop_total == 4:
+            # Reverse the import layout (0,3,2,1). The writer swaps the
+            # first two slots, producing Max MOD order (1,2,0), (2,3,0).
+            a, b, c, d = face.loop_indices
+            yield (c, d, a), face.material_index
+            yield (b, c, a), face.material_index
+        else:
+            yield tuple(face.loop_indices), face.material_index
+
+
+def replay_quads(mesh, polygons, indices, material_index):
+    """Only replay recorded triangles when every face still has its expected loops."""
+    try:
+        pairs = json.loads(mesh['mod_quad_pairs'])
+        layout = list(quads.layout(polygons, pairs))
+    except (ValueError, TypeError, IndexError, StopIteration, RuntimeError):
+        return False
+    if len(layout) != len(mesh.polygons):
+        return False
+    for face, (ids, corners) in zip(mesh.polygons, layout):
+        actual = [indices[v] for v in face.vertices]
+        expected = [c['index'] for c in corners]
+        if actual != expected:
+            # Pre-0.6.2 pairs may start one corner earlier. Align UV loops too.
+            if len(ids) != 2 or actual != expected[-1:] + expected[:-1]:
+                return False
+            corners[:] = corners[-1:] + corners[:-1]
+    uv = mesh.uv_layers.active
+    slots = list(mesh.materials) or [None]
+    for face, (ids, corners) in zip(mesh.polygons, layout):
+        if len(ids) == 1:
+            # Distinct loops may share a source index but carry different UVs.
+            polygons[ids[0]]['material'] = material_index(slots[face.material_index])
+            for corner, loop in zip(corners, face.loop_indices):
+                corner['uv'] = tuple(uv.data[loop].uv) if uv else (0., 0.)
+            continue
+        coords = {corner['index']: tuple(uv.data[loop].uv) if uv else (0., 0.)
+                  for corner, loop in zip(corners, face.loop_indices)}
+        for i in ids:
+            polygons[i]['material'] = material_index(slots[face.material_index])
+            for corner in polygons[i]['corners']:
+                corner['uv'] = coords[corner['index']]
+    return True
+
+
 def retained_break_geometry(original, numbered, material_index):
     """Preserve original order and float records when import-local geometry still matches."""
     groups = group_break_polygons(original)
@@ -474,13 +562,23 @@ def retained_break_geometry(original, numbered, material_index):
             return None
         polygons = groups[number]
         indices = sorted({corner['index'] for poly in polygons for corner in poly['corners']})
-        if len(mesh.vertices) != len(indices) or len(mesh.polygons) != len(polygons):
+        repeats = list(mesh.get('mod_repeated_vertices', ()))
+        if any(i < 0 or i >= len(original['vertices']) for i in repeats):
+            return None
+        indices.extend(repeats)
+        if len(mesh.vertices) != len(indices):
             return None
         # Mirror the import subtraction exactly. A world-space rotation and translation
         # can round even untouched coordinates and cause an unwanted radius rewrite.
         for vertex, index in zip(mesh.vertices, indices):
             if tuple(vertex.co) != tuple(Vector(original['vertices'][index]) - pivot):
                 return None
+        if 'mod_quad_pairs' in mesh:
+            if not replay_quads(mesh, polygons, indices, material_index):
+                return None
+            continue
+        if len(mesh.polygons) != len(polygons):
+            return None
         slots = list(mesh.materials) or [None]
         uv = mesh.uv_layers.active
         for face, poly in zip(mesh.polygons, polygons):
@@ -645,22 +743,30 @@ def prepare_imported_export(context, collection, destination, break_mode, split_
             original = model['meshes'][source_index]
             original['_source_index'] = source_index
             geometries.append(original)
-            original['vertices'] = [tuple(vertex.co) for vertex in mesh.vertices]
+            positions = [tuple(vertex.co) for vertex in mesh.vertices]
+            if 'mod_quad_pairs' in mesh:
+                indices = list(range(len(original['vertices'])))
+                indices.extend(mesh.get('mod_repeated_vertices', ()))
+                if (len(indices) == len(positions)
+                        and all(0 <= i < len(original['vertices']) and pos == original['vertices'][i]
+                                for pos, i in zip(positions, indices))
+                        and replay_quads(mesh, original['polygons'], indices, material_index)):
+                    continue
+            original['vertices'] = positions
             changed = (len(mesh.polygons) != len(original['polygons']) or
                        any(len(face.vertices) != 3 or tuple(face.vertices) != tuple(poly['corners'][i]['index'] for i in (1, 0, 2))
                            for face, poly in zip(mesh.polygons, original['polygons'])))
             local_mats = list(mesh.materials) or [None]
             if changed:
-                mesh.calc_loop_triangles()
                 polygons = []
-                for tri in mesh.loop_triangles:
+                for loops, slot in export_triangles(mesh):
                     corners = []
-                    for loop in (tri.loops[1], tri.loops[0], tri.loops[2]):
+                    for loop in (loops[1], loops[0], loops[2]):
                         index = mesh.loops[loop].vertex_index
                         uv = tuple(mesh.uv_layers.active.data[loop].uv) if mesh.uv_layers.active else (0., 0.)
                         raw = struct.pack('<I3f2fI', index, 0., 0., 0., *uv, 0)
                         corners.append({'index': index, 'uv': uv, 'raw': raw})
-                    index = material_index(local_mats[tri.material_index])
+                    index = material_index(local_mats[slot])
                     polygons.append({'material': index, 'raw_header': struct.pack('<II3f', 3, index, 0., 0., 0.), 'corners': corners})
                 original['polygons'] = polygons
             else:
@@ -737,7 +843,6 @@ def authored_geometry(context, obj, material_index, split_angle=None, direct_nor
             finally:
                 bm.free()
             mesh = split_mesh
-        mesh.calc_loop_triangles()
         if len(mesh.vertices) > 65536:
             raise ValueError('Mesh exceeds the MOD vertex index limit')
         vertices = []
@@ -751,10 +856,10 @@ def authored_geometry(context, obj, material_index, split_angle=None, direct_nor
         supplied_normals = []
         mirrored = direct_normals and evaluated.matrix_world.to_3x3().determinant() < 0.0
         uv = mesh.uv_layers.active
-        for tri in mesh.loop_triangles:
+        for loops, slot in export_triangles(mesh):
             corners = []
             face_normals = []
-            ordered_loops = (tri.loops[0], tri.loops[1], tri.loops[2]) if mirrored else (tri.loops[1], tri.loops[0], tri.loops[2])
+            ordered_loops = (loops[0], loops[1], loops[2]) if mirrored else (loops[1], loops[0], loops[2])
             for loop_id in ordered_loops:
                 index = mesh.loops[loop_id].vertex_index
                 coords = tuple(uv.data[loop_id].uv) if uv else (0., 0.)
@@ -765,7 +870,7 @@ def authored_geometry(context, obj, material_index, split_angle=None, direct_nor
                     if normal.length_squared:
                         normal.normalize()
                     face_normals.append(to_mod_coordinates(normal))
-            index = material_indices[tri.material_index]
+            index = material_indices[slot]
             polygons.append({'material': index, 'raw_header': struct.pack('<II3f', 3, index, 0., 0., 0.), 'corners': corners})
             if direct_normals:
                 supplied_normals.append(face_normals)

@@ -175,6 +175,28 @@ def combine_break_geometry(pieces):
     return {'vertices': vertices, 'polygons': polygons, 'unknown': []}
 
 
+def _face_normal(vertices, corners):
+    a, b, c = (vertices[corner['index']] for corner in corners)
+    u = tuple(b[i] - a[i] for i in range(3))
+    v = tuple(c[i] - a[i] for i in range(3))
+    cross = (u[2]*v[1] - u[1]*v[2], u[0]*v[2] - u[2]*v[0], u[1]*v[0] - u[0]*v[1])
+    length = math.sqrt(sum(x*x for x in cross))
+    return tuple(x / length for x in cross) if length else (0.0, 0.0, 0.0)
+
+
+def _max_triangles(mesh):
+    # Max fan (0,i,i+1), cyclically rotated into MOD writer order.
+    for poly in mesh['polygons']:
+        if len(poly['corners']) != 4:
+            yield poly
+            continue
+        for order in ((1, 2, 0), (2, 3, 0)):
+            corners = [poly['corners'][i].copy() for i in order]
+            normal = _face_normal(mesh['vertices'], corners)
+            header = struct.pack('<II3f', 3, poly['material'], *normal)
+            yield dict(material=poly['material'], raw_header=header, corners=corners)
+
+
 def recalculate_normals(mesh):
     """Use the old exporter's per-material, shared-vertex averaging approach."""
     totals = {}
@@ -183,12 +205,7 @@ def recalculate_normals(mesh):
         corners = polygon['corners']
         if len(corners) != 3:
             raise ValueError('Normal recalculation requires triangles')
-        a, b, c = (mesh['vertices'][corner['index']] for corner in corners)
-        u = tuple(b[i] - a[i] for i in range(3))
-        v = tuple(c[i] - a[i] for i in range(3))
-        cross = (u[2]*v[1] - u[1]*v[2], u[0]*v[2] - u[2]*v[0], u[1]*v[0] - u[0]*v[1])
-        length = math.sqrt(sum(x*x for x in cross))
-        normal = tuple(x / length for x in cross) if length else (0.0, 0.0, 0.0)
+        normal = _face_normal(mesh['vertices'], corners)
         face_normals.append(normal)
         for corner in corners:
             key = (polygon['material'], corner['index'])
@@ -237,9 +254,13 @@ def rewrite_geometry(data, meshes):
         original = originals[source_index] if source_index is not None else None
         changed_vertices = original is None or mesh['vertices'] != original['vertices']
         positions_changed = positions_changed or changed_vertices
-        if not mesh.get('_normals_supplied') and (changed_vertices or len(mesh['polygons']) != len(original['polygons']) or
+        recalc = not mesh.get('_normals_supplied') and (changed_vertices or len(mesh['polygons']) != len(original['polygons']) or
                 any([c['index'] for c in p['corners']] != [c['index'] for c in q['corners']]
-                    for p, q in zip(mesh['polygons'], original['polygons']))):
+                    for p, q in zip(mesh['polygons'], original['polygons'])))
+        # Compare before splitting so unchanged corner normals survive conversion.
+        if any(len(p['corners']) == 4 for p in mesh['polygons']):
+            mesh = {**mesh, 'polygons': list(_max_triangles(mesh))}
+        if recalc:
             recalculate_normals(mesh)
         payloads.append(write_geometry(mesh))
     data = update_lod_distances(data, len(source_chunks), len(meshes))
@@ -315,8 +336,8 @@ def parse_model(data):
         raise ValueError('No MOD0 geometry')
     for mesh in meshes:
         for poly in mesh['polygons']:
-            if len(poly['corners']) != 3:
-                raise ValueError('Only triangle polygons are supported')
+            if len(poly['corners']) not in (3, 4):
+                raise ValueError('Expected a triangle or quad polygon')
             if poly['material'] >= len(materials):
                 raise ValueError('Polygon material index out of range')
     return {'meshes': meshes, 'points': point_records, 'materials': materials}
