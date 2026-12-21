@@ -1,5 +1,7 @@
 # Blender SFC MOD Import/Export
 
+![USS Majestic transitioning from a cyan wireframe to a sunlit, textured hull in Blender SFC MOD Import/Export](docs/images/majestic-banner.png)
+
 Version 1.0.0 is the first stable Blender release for Starfleet Command: Orion Pirates `.mod` import and export. SFC3-specific features are outside the current scope.
 
 For installation and step-by-step Blender workflows, see the [user guide](docs/user-guide.md).
