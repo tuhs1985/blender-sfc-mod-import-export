@@ -1,8 +1,10 @@
 # SFC MOD add-on user guide
 
-This guide covers the experimental Blender importer and exporter for Starfleet Command: Orion Pirates. The add-on's menu also names other SFC versions; compatibility with each version has not been established.
+This guide covers the Blender importer and exporter for Starfleet Command: Orion Pirates. The add-on's menu also names other SFC versions; compatibility with each version has not been established.
 
 ## 1. Install the add-on
+
+Install one edition at a time. **Standard** includes the classic MOD workflow, textures, smoothing, quad restoration, welding, preferences and editing metadata. **Full** adds Modernization material packs. Both use the same add-on name. To switch editions, remove the current add-on, restart Blender and install the other ZIP. Note any custom preferences before removal.
 
 1. Download the installable add-on ZIP from the [GitHub releases page](https://github.com/tuhs1985/blender-sfc-mod-import-export/releases). If you are building it from the project source, follow the archive command in the project README. This guide is also included in the ZIP as `io_scene_sfc_mod/USER_GUIDE.md`.
 2. In Blender, open **Edit > Preferences > Add-ons**.
@@ -10,24 +12,44 @@ This guide covers the experimental Blender importer and exporter for Starfleet C
 4. Enable **Starfleet Command 1/2/OP/3 MOD Import/Export** if Blender does not enable it automatically.
 5. Close Preferences. If an update gives an import error, close and restart Blender, then install or enable the updated archive again.
 
+### Set your defaults
+
+In **Edit > Preferences > Add-ons**, search for **Starfleet Command** and expand the add-on. **Restore Defaults** resets only the five SFC MOD choices. If automatic preference saving is disabled, use Blender's **Save Preferences**. Changes in the file browser apply to that operation only.
+
+Imports start with **Automatic** and **Restore Quads** on. **Use Saved Settings when available** enables the two-option preset below. Turn this preference off to start with your independent choices even with matching data. **Automatic** still uses saved smoothing when available. Choose **Reconstruct Smoothing** to estimate it every time.
+
+Exports start with **Blender Normals** and **Save .sfcmeta** on. Clearing **Save .sfcmeta** skips writing editing data and leaves existing companions untouched. A previous companion may no longer match the exported MOD.
+
 ## 2. Import a ship
 
 1. Choose **File > Import > Starfleet Command 1/2/OP/3 (.mod)**.
-2. Select the standard model, for example `fca.mod`. In the right panel, leave **Import Smoothing** checked to use the model's stored normals, or uncheck it for flat faces. Click the import button.
+2. Select the standard model, for example `fca.mod`. In **SFC Import Options** on the right, choose a smoothing mode and decide whether to restore quads. Click the import button.
 3. To edit the destruction model too, repeat the import with `fca_brk.mod`.
 4. In Blender's Outliner, expand the new collections to see the meshes and point objects. The standard file's LODs appear as separate meshes; the break file's debris appears as separate meshes.
 
-In the import file browser's right panel, **Import Smoothing** is on by default. It applies the MOD's stored corner-normal directions to Blender shading and keeps flat-shaded material faces flat. Turn it off to import the faces flat without applying the stored normals. The original records are retained for unchanged standard exports in either case. Blender normalizes non-unit normals and substitutes its own direction for a zero normal, so its preview cannot reproduce those original numerical values exactly.
+| Smoothing mode | What you get |
+| --- | --- |
+| **Automatic** (default) | Uses matching .sfcmeta data when available. Otherwise it reconstructs editable smoothing. Check the import message to see which path ran. |
+| **Restore Saved Smoothing** | Requires matching data. A missing, damaged or outdated companion stops the import before creating objects. |
+| **Reconstruct Smoothing** | Estimates sharp edges and welds eligible seams within 0.0001 model units per LOD or piece. This can reduce vertex counts. It leaves no custom normals. |
+| **Preserve Original Normals** | Uses the MOD's stored corner normals and flat material flags. Keeps detached vertices in place. Choose this for the closest preview of the original shading. |
+| **Flat** | Displays each face separately without welding or custom normals. |
+
+For legacy models, **Automatic** can change topology even with **Restore Quads** off. Estimated edges may need manual correction. In Edit Mode, select an edge and use **Edge > Mark Sharp** or **Clear Sharp**. Switch to Object Mode to inspect the shading. Stored normals may intentionally smooth steep folds. An inward-facing cap can also be intentional. Check the original before changing either.
+
+The importer retains the source records separately. Blender normalizes non-unit normals and substitutes its own direction for a zero normal. Choose **Preserve Original** on export when eligible to reuse the source shading, including after a Flat import.
 
 **Native quads** always import as four-sided faces, even with Restore Quads off. Export splits each native quad along its first and third corners, following the original Max importer. Newly created Blender quads use the same diagonal rule. Blender's viewport may display a different diagonal on a twisted face. A face that repeats a vertex gets a coincident vertex in Blender for safe shading. Rebuilding edited geometry can retain this extra vertex.
 
-**Restore Quads** is off by default. Enable it in the import panel to join compatible triangle pairs for editing. Triangle records alone cannot reliably distinguish an authored quad from two intentional triangles. The estimate may miss real quads or join intentional triangles. Leave it off when the original triangle layout matters.
+With the default preset enabled, when you select a matching MOD, **Use Saved Settings** shows the matching `.sfcmeta` filename and automatically selects **Restore Saved Smoothing** and **Restore Quads**. Clear **Use Saved Settings** to reconstruct smoothing and keep triangles. To keep saved shading with triangles, clear only **Restore Quads**. You can adjust either option independently.
 
-Each LOD or break piece is handled separately. The importer checks materials, UVs, corner normals, winding and face shape. It follows regular strips and closed loops, including on some curved surfaces. A single example can support at most one new join by shape alone. Scrambled triangle order can still leave many triangles or suggest incorrect joins. Import Smoothing controls shading independently. No companion break file is required.
+Without a valid match, **Use Saved Settings** is unavailable and **Restore Quads** follows your preference. With a valid companion, every smoothing mode uses only the recorded pairs. Otherwise the importer estimates pairs. Triangle records alone cannot reliably distinguish an authored quad from two intentional triangles. The estimate may miss real quads or join intentional triangles. Leave it off when the original triangle layout matters.
+
+For estimates, each LOD or break piece is handled separately. The importer checks materials, UVs, corner normals, winding and face shape. It follows regular strips and closed loops, including on some curved surfaces. A single example can support at most one new join by shape alone. Scrambled triangle order can still leave many triangles or suggest incorrect joins. Smoothing and quad restoration are independent. No companion break file is required.
 
 **Before subdividing**, inspect the restored wireframe, especially around holes, caps, seams and twisted details. In Object Mode add a Subdivision Surface modifier, choose Catmull-Clark and set Levels Viewport to 1 or 2. Toggle the modifier's monitor icon to compare. Leave it unapplied while inspecting. If a join cuts across a detail, select that face in Edit Mode and use **Ctrl+T** to triangulate it, then check the diagonal. Subdivision can soften hard features and increase the export vertex count.
 
-With **Keep Current Export**, unchanged geometry reuses the original triangle order and diagonals, including after saving and reopening a .blend file. UV edits on a shared corner apply to both triangles. Shape or topology edits, evaluated transforms and explicit smoothing conversions can trigger fresh triangulation. MOD output always uses triangles.
+With **Preserve Original**, compatible unchanged geometry reuses the original triangle order and diagonals, including after saving and reopening a .blend file. UV, geometry or shading edits can invalidate preservation. Choose Blender Normals or Split Surfaces to export those edits as triangles.
 
 Importing the break model is optional. Import warnings may report missing or ambiguous texture files; the model can still be imported and the textures assigned in Blender.
 
@@ -71,6 +93,16 @@ The importer attempts to find referenced textures beside the MOD file. Assign or
 
 The exported MOD stores local texture name references. OP looks in the model folder, so put the actual images beside the exported MOD yourself. The add-on reports textures outside the save folder; it does not copy or convert them. Use standard ASCII characters for point names and texture filenames referenced by the MOD, such as unaccented English letters, numbers and underscores; the game's encoding for other characters has not been established.
 
+### Join detached surfaces for editing
+
+1. Import your MOD with **Preserve Original Normals** to keep the stored shading. **Restore Quads** is optional. If you imported flat, welding keeps the flat faces.
+2. In **Object Mode**, make one imported LOD or break piece active. Before adding shape keys, choose **Object > SFC Weld and Preserve Shading** in the 3D Viewport. You can also press **F3** and search for **SFC Weld**.
+3. Check the reported vertex reduction. Inspect seams in Material Preview. Use **Ctrl+Z** to undo. Repeat separately for any other LODs or pieces.
+
+The tool matches opposite boundary edges within 0.00001 local units. It preserves UVs per corner, marks shading differences sharp and keeps the current corner normals. Point contacts, ambiguous overlaps, collapsing faces and edges with more than two sides are skipped. Check touching parts that should move separately. Two matching open edges may belong to independent parts.
+
+Welding changes topology. Use **Blender Normals** to retain shared vertices. **Split Surfaces** detaches them on export and recalculates normals, which can change shading and increase the vertex count. Welding does not recover numbered Max groups, add creases or apply subdivision.
+
 ### View UVs for one material
 
 1. Select the mesh and enter **Edit Mode** with `Tab`.
@@ -89,20 +121,30 @@ If every face's UVs still appear, check the UV Editor's **UV Sync Selection** se
    - **Auto** exports the available standard and break models, for example `fca.mod` and `fca_brk.mod`.
    - **Standard Model Only** exports the standard model and its LODs.
    - **Break Model Only** exports the destruction pieces.
-5. In the right panel, choose **Smoothing** as described below. If the model has multiple LODs, its switching-distance fields are displayed directly; change any values you want. Leave them as shown to keep the existing or automatically initialized settings. Then click the export button.
-6. If an output file already exists, the options dialog lists an overwrite checkbox for it, checked by default. Uncheck an existing file to leave it untouched. Cancel the dialog to stop that export.
+5. In the right panel, choose **Export Smoothing** as described below. If the model has multiple LODs, its switching-distance fields are displayed directly; change any values you want. Leave them as shown to keep the existing or automatically initialized settings. Then click the export button.
+6. If an output file already exists, the options dialog lists an overwrite checkbox for it, checked by default. Uncheck a model to leave both its MOD and its editing file untouched. Cancel the dialog to stop that export.
 
-In the export file browser's right panel, the **Smoothing** dropdown offers:
+Choose **Export Smoothing** in the right panel.
 
-- **Keep Current Export** (default) retains the existing export behavior, including original normal records for unchanged imported geometry.
-- **Direct Corner Normals** writes Blender's evaluated corner normal directions without splitting shared vertices. It uses Blender's current shading, including imported normals where Blender can represent them.
-- **Split Smoothing Boundaries** splits export vertices at Blender's sharp or shading boundaries, then recalculates normals. The editable Blender mesh is not detached.
+- **Blender Normals** (default) writes Blender's evaluated corner directions without extra vertex splits. Choose this to export edits, including shading-only changes.
+- **Split Surfaces** splits a temporary mesh at sharp edges or changes in corner normals, then recalculates normals.
+- **Preserve Original** reuses compatible imported shading and original triangle records. A missing import snapshot, a changed transform, a modifier, welding, reconstruction or an edit to geometry, UVs, slots or shading can prevent replay. The panel explains when this option is unavailable. Select another mode or restore the unchanged import.
+
+**Geometry** shows evaluated input and final vertex counts and triangles per LOD and for all break pieces combined. Watch for the warning at 65,000 vertices. No export mode automatically welds or corrects inverted faces.
 
 Check the results in MOD Viewer. The direct-normal option has automated checks, but its appearance in OP has not yet been established.
 
-The export limit is 65,536 vertices per standard LOD or across the combined break model. Smoothing preparation can split vertices and increase the exported count. A mesh already near 65,000 vertices may exceed the limit after smoothing; one at 65,536 will exceed it if smoothing adds any vertices. Leave room below the limit when using smoothing preparation.
+The export limit is 65,536 vertices per standard LOD or across the combined break model. **Geometry** shows evaluated input and export vertex counts and the final triangle count. The panel warns at 65,000 vertices. A count of 65,536 fits exactly. If **Split Surfaces** goes over the limit, choose **Blender Normals** or reduce geometry.
 
 Imported LOD distances are retained. New models start with `0, 100, 200, 300, 400`; when an imported model needs an additional distance, an empty entry is initialized using 100-unit spacing. Classic export leaves all texture files in place. The optional pack exporter copies only selected replacement images into its own folder.
+
+### Keep your smoothing and quads
+
+With **Save .sfcmeta** enabled, each MOD export writes a small editing file beside the model. For example, `FCA.mod` goes with `FCA.sfcmeta`, and `FCA_brk.mod` goes with `FCA_brk.sfcmeta`. Copy or rename each pair together, keeping the same stem. Orion Pirates uses the ordinary MOD. The companion is for editing in Blender and works independently of the material pack. Both files share one overwrite choice.
+
+The companion records which vertices were shared before export, sharp edges, smooth and flat faces, custom normals when present, and which triangles came from a quad. Even after **Split Surfaces**, reopening with saved smoothing restores those connections and keeps deliberately detached vertices separate. Keep **Restore Quads** checked to recover those exact pairs and their diagonals. Uncheck it to edit triangles with saved shading. A native quad in a legacy file still imports as a quad.
+
+Keep the .blend for your modifiers, loose geometry, original n-gons and other scene details. The companion describes the evaluated surfaces, with small rounding differences possible in transformed normals. If you change the MOD with another tool or interrupt a copy, its companion may no longer match. Restore both files from the same export, or import without saved smoothing and export a new pair after checking the result.
 
 ## 6. Check the result and messages
 
@@ -114,7 +156,7 @@ If Blender reports that it cannot write to the destination, choose a folder wher
 
 ## 7. Modernization material packs
 
-Use this optional workflow for the Unreal wrapper. Leave the original colour and illumination textures connected to the Blender shader. The pack controls refer to separate image files on disk. They do not change the viewport shader.
+This optional workflow requires the **Full** edition and targets the Unreal wrapper. Leave the original colour and illumination textures connected to the Blender shader. The pack controls refer to separate image files on disk. They do not change the viewport shader.
 
 ### Prepare the ship
 

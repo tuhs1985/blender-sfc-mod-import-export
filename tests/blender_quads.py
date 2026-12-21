@@ -105,6 +105,35 @@ def check_native(folder, source):
                     return addon.parse_model(result[0])['meshes'][0]['polygons']
                 actual = [(p['material'], [c['raw'] for c in p['corners']]) for p in export()]
                 assert actual == expected, (brk, restore, smooth)
+                # Preserve Original must also publish valid editing data. One native
+                # triangle repeats vertex 685. MOD order and import order differ.
+                captured = {}
+                if brk:
+                    output, _ = addon.prepare_break_export(bpy.context, group, file, capture=captured)
+                else:
+                    output, _ = addon.prepare_standard_export(group, file, capture=captured)
+                obj = next(o for o in group.objects if o.type == 'MESH')
+                part_id = obj.get('mod_piece_id', 0)
+                meta = addon.editing_mesh.checked_bytes(output, brk, {part_id: captured[obj.name]})
+                target = folder / ('saved_brk.mod' if brk else 'saved.mod')
+                target.write_bytes(output)
+                target.with_suffix('.sfcmeta').write_bytes(meta)
+                prior = set(bpy.data.collections)
+                addon.import_model(bpy.context, target, restore_quads=True, smoothing_mode='SAVED')
+                saved = next(c for c in set(bpy.data.collections)-prior if 'mod_source_filename' in c)
+                copy = next(o.data for o in saved.objects if o.type == 'MESH')
+                assert len(copy.vertices) == len(mesh.vertices) and copy.has_custom_normals == smooth
+                for a, b in zip(mesh.polygons, copy.polygons, strict=True):
+                    ids = list(b.vertices)
+                    assert any(a.vertices[:] == tuple(ids[i:] + ids[:i])
+                               for i in range(0, len(ids), 2 if len(ids) == 4 else 1))
+                    for loop in a.loop_indices:
+                        other = b.loop_start + ids.index(mesh.loops[loop].vertex_index)
+                        assert mesh.uv_layers.active.data[loop].uv[:] == copy.uv_layers.active.data[other].uv[:]
+                        if smooth:
+                            left = mesh.corner_normals[loop].vector.normalized()
+                            right = copy.corner_normals[other].vector.normalized()
+                            assert (left-right).length < .001, (a.index, loop, left, right)
                 if not restore and smooth:
                     for opts in (dict(direct_normals=True), dict(split_angle='BLENDER')):
                         faces = export(**opts)

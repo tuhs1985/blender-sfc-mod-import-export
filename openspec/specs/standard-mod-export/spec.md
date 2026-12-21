@@ -91,3 +91,10 @@ The project SHALL accept MOD Viewer inspection as the user's development check a
 #### Scenario: In-game check
 - **WHEN** the user confirms an export in OP
 - **THEN** that in-game confirmation supersedes a separate MOD Viewer check for the same test.
+
+### Requirement: Retain authored facing on standard export
+The exporter SHALL preserve the model's current face orientation through triangulation and smoothing in both direct normals and surface split modes.
+
+#### Scenario: Daedalus round trip
+- **WHEN** Daedalus is imported and exported without manual edits in either smoothing mode
+- **THEN** each Bussard dome retains all 108 inward-facing triangles with consistent stored face normals

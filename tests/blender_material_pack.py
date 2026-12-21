@@ -139,13 +139,14 @@ def check(root):
     assert not (root/'changed/mods/pilot/mod.json').exists()
 
 
-addon.register()
-try:
-    if '--' in sys.argv:
-        check(Path(sys.argv[sys.argv.index('--')+1]))
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            check(Path(tmp))
-finally:
-    addon.unregister()
-print('PASS material pack')
+if __name__ == '__main__':
+    addon.register()
+    try:
+        if '--' in sys.argv:
+            check(Path(sys.argv[sys.argv.index('--')+1]))
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                check(Path(tmp))
+    finally:
+        addon.unregister()
+    print('PASS material pack')

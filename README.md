@@ -1,14 +1,27 @@
 # Blender SFC MOD Import/Export
 
-This project develops an experimental Blender add-on for importing and exporting Starfleet Command: Orion Pirates `.mod` models. SFC3-specific features are outside the current scope.
+Version 1.0.0 is the first stable Blender release for Starfleet Command: Orion Pirates `.mod` import and export. SFC3-specific features are outside the current scope.
 
 For installation and step-by-step Blender workflows, see the [user guide](docs/user-guide.md).
 
-## Restore quads for editing
+## Choose one edition
 
-In v0.6.3, enable **Restore Quads** in the import browser to reconstruct likely quads from triangle pairs. It defaults to off. Native four-corner faces import as quads either way. Inspect the result before editing, especially around holes and caps. The add-on does not weld vertices or apply subdivision.
+- **Standard** includes classic textures, MOD import and export, smoothing, welding, quads, preferences and editing metadata.
+- **Full** adds Modernization material pack tools for the Unreal wrapper.
 
-**Keep Current Export** preserves unchanged restored triangle pairs and their original diagonals. Native and newly authored quads export as triangles. See the [quad restoration tests and limitations](docs/quad-restoration.md).
+[Release notes](docs/release-1.0.0.md) cover installation, defaults and known limitations.
+
+## Restore smoothing and quads for editing
+
+**Automatic** restores saved smoothing when a matching `.sfcmeta` file is available. Otherwise it welds safe seams within each LOD or break piece and estimates editable sharp edges. Check the result in Edit Mode and use **Mark Sharp** or **Clear Sharp** to correct individual edges. Choose **Restore Saved Smoothing** to require matching data, **Reconstruct Smoothing** to estimate again, **Preserve Original Normals** to retain MOD shading and detached vertices, or **Flat** for separate face shading.
+
+Configure the five defaults under **Edit > Preferences > Add-ons > Starfleet Command**. Use **Restore Defaults** there to reset them.
+
+By default, when a matching `.sfcmeta` is valid, the import browser checks **Use Saved Settings** and selects **Restore Saved Smoothing** and **Restore Quads**. Clear only **Restore Quads** to keep triangles with saved shading. Without a match, quad restoration starts on and estimates pairs. Native four-corner faces import as quads either way. Inspect the result before editing, especially around holes and caps.
+
+To connect detached surfaces while retaining the original shading, import with **Preserve Original Normals**, select one imported LOD or break piece in Object Mode and choose **Object > SFC Weld and Preserve Shading**. This optional edit works with triangles or restored quads. See the [weld checks](docs/weld-shading.md) for the Majestic and WZ FCA comparisons.
+
+**Blender Normals** (default) exports current shading. **Split Surfaces** detaches shading boundaries on a temporary mesh. **Preserve Original** preserves unchanged restored triangle pairs and their original diagonals. Native and newly authored quads export as triangles. See the [quad restoration tests and limitations](docs/quad-restoration.md).
 
 ## Inspect a MOD container
 
@@ -24,17 +37,18 @@ Add `--geometry` to decode observed `MOD0` records and report vertex, polygon, a
 
 ## Modernization material packs
 
-Use **Material Properties > SFC Modernization** to assign replacements. Export a standalone pack or enable **Include modernization pack** during MOD export. See [pack instructions](docs/user-guide.md#7-modernization-material-packs) and [contract and verification notes](docs/material-packs.md).
+In Full, use **Material Properties > SFC Modernization** to assign replacements. Export a standalone pack or enable **Include modernization pack** during MOD export. See [pack instructions](docs/user-guide.md#7-modernization-material-packs) and [contract and verification notes](docs/material-packs.md).
 
-## Experimental Blender importer
+## Blender importer
 
-The source add-on is in `addon/io_scene_sfc_mod/`; a local installable archive can be created with:
+The source add-on is in `addon/io_scene_sfc_mod/`; build both installable ZIPs in `output/` and test them with your Blender executable.
 
 ```powershell
 python tools/package_addon.py
+python tests/check_packages.py "path/to/blender"
 ```
 
-Install the archive through Blender's add-on preferences, enable **Starfleet Command 1/2/OP/3 MOD Import/Export**, then use **File > Import > Starfleet Command 1/2/OP/3 (.mod)**. The import window's **Import Smoothing** option applies stored corner normals by default; turn it off for flat faces. The add-on imports standard models as separate LOD meshes and `_brk` models as separate pieces, with point empties, material slots, diffuse maps and illumination. It has been tested in Blender 5.0.1 with original OP FCA and other local examples; compatibility with every game version remains unverified. Break pieces use matching numbered pivots when present; when absent, origins remain at the model origin without a warning. Blender's shading may differ from the original viewer, including because Blender normalizes stored normals.
+Install the archive through Blender's add-on preferences, enable **Starfleet Command 1/2/OP/3 MOD Import/Export**, then use **File > Import > Starfleet Command 1/2/OP/3 (.mod)**. The add-on imports standard models as separate LOD meshes and `_brk` models as separate pieces, with point empties, material slots, diffuse maps and illumination. It has been tested in Blender 5.0.1 with original OP FCA and other local examples; compatibility with every game version remains unverified. Break pieces use matching numbered pivots when present; when absent, origins remain at the model origin without a warning. Blender's shading may differ from the original viewer, including because Blender normalizes stored normals.
 
 Break pieces follow the manual's Max authoring convention: for `kca_brk.mod`, the objects are named `kca_brk_1`, `kca_brk_2`, etc. These names are generated for Blender; the MOD contains zero-based numeric piece IDs, which are retained as `mod_piece_id` custom properties (so `kca_brk_1` has ID 0). Original named pivot records remain separate empties. Blender adds a suffix when an object name already exists in the same file; exporters must account for that rather than relying on names alone.
 
@@ -44,7 +58,7 @@ The planned exporter follows the same user-directed texture policy: it must not 
 
 For the installed OP reference, select `C:\Program Files (x86)\Taldren Software Inc\Starfleet Command Orion Pirates\Assets\Models\fca\fca.mod` in the import dialog.
 
-## Experimental standard-model exporter
+## standard-model exporter
 
 ### Organizing models for export
 
@@ -70,11 +84,11 @@ For now, use ASCII characters for point names and texture filenames referenced b
 
 The add-on includes **File > Export > Starfleet Command 1/2/OP/3 (.mod)** for supported standard models imported with this version. Select a mesh or point in the imported model collection first. It preserves the original file's undecoded records and supports changes to UVs, face material indices, existing point positions/names and existing texture image references. It validates before writing, reports textures outside the save folder, and stores the complete warning list in a Blender Text Editor document.
 
-New Blender models can be exported experimentally: place their mesh objects and named point empties in one collection, name multiple LOD meshes with a common prefix and numeric suffix (for example `fca_1`, `fca_2`), select one mesh, and export. A mesh without that naming pattern exports as a single LOD. The evaluated meshes are triangulated; UVs, diffuse and emission images, and collection empties are encoded. If a mesh belongs to several collections, the first eligible collection is used. Imported models can include added or removed named LODs, object transforms and evaluated modifiers. Changed geometry recalculates the header radius and old-plugin-style normals; unchanged geometry retains original values. Existing LOD transition distances are retained; the user accepted the MOD Viewer LOD checkout as sufficient. Direct-normal and split-boundary export modes use Blender shading; some shader settings are not encoded. Added or removed points and material slots and changed texture assignments are encoded. The user reports successful OP tests of an exported custom single-LOD FCA and a multi-LOD KCA before these newer edits were implemented.
+To export newly authored Blender models, place their mesh objects and named point empties in one collection, name multiple LOD meshes with a common prefix and numeric suffix (for example `fca_1`, `fca_2`), select one mesh, and export. A mesh without that naming pattern exports as a single LOD. The evaluated meshes are triangulated; UVs, diffuse and emission images, and collection empties are encoded. If a mesh belongs to several collections, the first eligible collection is used. Imported models can include added or removed named LODs, object transforms and evaluated modifiers. Changed positions recalculate the header radius. Choose the export mode to control shading. Existing LOD transition distances are retained; the user accepted the MOD Viewer LOD checkout as sufficient. Direct-normal and split-boundary export modes use Blender shading; some shader settings are not encoded. Added or removed points and material slots and changed texture assignments are encoded. The user reports successful OP tests of an exported custom single-LOD FCA and a multi-LOD KCA before these newer edits were implemented.
 
-## Experimental break-model export
+## break-model export
 
-The export file browser's right panel explains the **Auto**, **Standard Model Only**, and **Break Model Only** dropdown. Auto writes the available standard and break models, using `fca.mod` and `fca_brk.mod` for the chosen base name. For newly authored pieces, use names such as `fca_brk_1` and place them in the model collection; imported break objects retain their numeric piece IDs. If outputs already exist, the overwrite dialog lists them with individual checked-by-default choices. Uncheck a file to leave it untouched; cancel to write nothing. Existing files are rechecked before replacement. Blender background runs cannot display the dialog and will not overwrite existing files through the main export operator.
+The export file browser's right panel explains the **Auto**, **Standard Model Only**, and **Break Model Only** dropdown. Auto writes the available standard and break models, using `fca.mod` and `fca_brk.mod` for the chosen base name. For newly authored pieces, use names such as `fca_brk_1` and place them in the model collection; imported break objects retain their numeric piece IDs. With **Save .sfcmeta** enabled (default), each MOD gets an adjacent `.sfcmeta` editing file in every export mode, independently of material packs. Move or rename both files together. Each pair shares one overwrite checkbox. Uncheck a pair to leave it untouched or cancel to write nothing. Existing files are rechecked before replacement. Blender background runs cannot display the dialog and will not overwrite existing files through the main export operator.
 
 The export file browser's right panel displays switching-distance fields for models with multiple LODs. Edit them directly or leave the displayed values unchanged. Imported values are retained. New models use 0, 100, 200, 300 and 400; new empty entries on an imported model extend the preceding distance by at least 100. The user accepted the MOD Viewer LOD checkout as sufficient; individual distance-triggered switching cases were not independently verified.
 
