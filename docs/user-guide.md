@@ -19,6 +19,16 @@ This guide covers the experimental Blender importer and exporter for Starfleet C
 
 In the import file browser's right panel, **Import Smoothing** is on by default. It applies the MOD's stored corner-normal directions to Blender shading and keeps flat-shaded material faces flat. Turn it off to import the faces flat without applying the stored normals. The original records are retained for unchanged standard exports in either case. Blender normalizes non-unit normals and substitutes its own direction for a zero normal, so its preview cannot reproduce those original numerical values exactly.
 
+**Native quads** always import as four-sided faces, even with Restore Quads off. Export splits each native quad along its first and third corners, following the original Max importer. Newly created Blender quads use the same diagonal rule. Blender's viewport may display a different diagonal on a twisted face. A face that repeats a vertex gets a coincident vertex in Blender for safe shading. Rebuilding edited geometry can retain this extra vertex.
+
+**Restore Quads** is off by default. Enable it in the import panel to join compatible triangle pairs for editing. Triangle records alone cannot reliably distinguish an authored quad from two intentional triangles. The estimate may miss real quads or join intentional triangles. Leave it off when the original triangle layout matters.
+
+Each LOD or break piece is handled separately. The importer checks materials, UVs, corner normals, winding and face shape. It follows regular strips and closed loops, including on some curved surfaces. A single example can support at most one new join by shape alone. Scrambled triangle order can still leave many triangles or suggest incorrect joins. Import Smoothing controls shading independently. No companion break file is required.
+
+**Before subdividing**, inspect the restored wireframe, especially around holes, caps, seams and twisted details. In Object Mode add a Subdivision Surface modifier, choose Catmull-Clark and set Levels Viewport to 1 or 2. Toggle the modifier's monitor icon to compare. Leave it unapplied while inspecting. If a join cuts across a detail, select that face in Edit Mode and use **Ctrl+T** to triangulate it, then check the diagonal. Subdivision can soften hard features and increase the export vertex count.
+
+With **Keep Current Export**, unchanged geometry reuses the original triangle order and diagonals, including after saving and reopening a .blend file. UV edits on a shared corner apply to both triangles. Shape or topology edits, evaluated transforms and explicit smoothing conversions can trigger fresh triangulation. MOD output always uses triangles.
+
 Importing the break model is optional. Import warnings may report missing or ambiguous texture files; the model can still be imported and the textures assigned in Blender.
 
 ## 3. Organize the objects

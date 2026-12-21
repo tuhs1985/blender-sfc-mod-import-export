@@ -4,6 +4,12 @@ This project develops an experimental Blender add-on for importing and exporting
 
 For installation and step-by-step Blender workflows, see the [user guide](docs/user-guide.md).
 
+## Restore quads for editing
+
+In v0.6.3, enable **Restore Quads** in the import browser to reconstruct likely quads from triangle pairs. It defaults to off. Native four-corner faces import as quads either way. Inspect the result before editing, especially around holes and caps. The add-on does not weld vertices or apply subdivision.
+
+**Keep Current Export** preserves unchanged restored triangle pairs and their original diagonals. Native and newly authored quads export as triangles. See the [quad restoration tests and limitations](docs/quad-restoration.md).
+
 ## Inspect a MOD container
 
 With Python installed, run:
@@ -94,7 +100,7 @@ See [model manual notes](docs/model-manual-op-notes.md) for the Orion Pirates sc
 
 ## Next steps
 
-Complete the remaining closeout review and retain the optional final Orion Pirates sample for the user's in-game check. Keep original game assets and third-party binaries out of the repository unless their redistribution is authorized.
+See the [parking lot](docs/parking-lot.md) for deferred work. Keep original game assets and third-party binaries out of the repository unless their redistribution is authorized.
 
 Substantive changes use [OpenSpec](https://github.com/Fission-AI/OpenSpec). Project context and change artifacts live in `openspec/`; Codex workflow skills are in `.agents/skills/`.
 
